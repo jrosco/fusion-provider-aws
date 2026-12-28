@@ -86,7 +86,7 @@ pub fn do_exists(r: model.Resource) -> bool needs { http.Client, std.sys.Clock, 
     }
 }
 
-pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
     match r {
         .IamRole { name, assume_role_policy, policy, path } => {
             let creds = aws.read_creds()?
@@ -95,6 +95,11 @@ pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, st
 
             aws.verify_policy(assume_role_policy)?
             let trust = aws.build_policy(assume_role_policy, creds, clock)?
+
+            let prev_policy: Option<model.PolicyDocument> = match prev {
+                .Some(model.Resource.IamRole { policy: pp, .. }) => pp.clone(),
+                _ => Option.None,
+            }
 
             // 1. create the role if it doesn't exist yet
             if !role_exists(name, creds, clock)? {
@@ -111,21 +116,23 @@ pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, st
                 }
             }
 
-            // 2. inline permission policy (idempotent — PutRolePolicy overwrites)
-            match policy {
-                .Some(doc) => {
-                    aws.verify_policy(doc)?
-                    let pj = aws.build_policy(doc, creds, clock)?
-                    let pn = inline_policy_name(name)
-                    let resp = iam_post(put_role_policy_body(name, pn, pj), creds, clock)?
-                    if resp.status == 200 {
-                        out.push("set inline policy '$pn' on '$name'\n")
-                    } else {
-                        let detail = resp.text() catch { _ => "" }
-                        fail aws.AwsError { why: "PutRolePolicy '$name': HTTP ${resp.status}\n$detail" }
+            // 2. inline permission policy (only if changed)
+            if policy != prev_policy {
+                match policy {
+                    .Some(doc) => {
+                        aws.verify_policy(doc)?
+                        let pj = aws.build_policy(doc, creds, clock)?
+                        let pn = inline_policy_name(name)
+                        let resp = iam_post(put_role_policy_body(name, pn, pj), creds, clock)?
+                        if resp.status == 200 {
+                            out.push("set inline policy '$pn' on '$name'\n")
+                        } else {
+                            let detail = resp.text() catch { _ => "" }
+                            fail aws.AwsError { why: "PutRolePolicy '$name': HTTP ${resp.status}\n$detail" }
+                        }
                     }
+                    .None => (),
                 }
-                .None => (),
             }
 
             if out.is_empty() { "role '$name' up to date\n" } else { out }

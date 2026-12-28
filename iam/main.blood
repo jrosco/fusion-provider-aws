@@ -21,17 +21,22 @@ pub fn main() -> u8 {
 fn serve() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let args = std.os.args()
     if args.len() < 2 {
-        std.sys.Stdio.eprintln("iam-provider: usage: <exists|apply|destroy> <config-json>")
+        std.sys.Stdio.eprintln("iam-provider: usage: <exists|apply|destroy> <config-json> [<previous-config-json>]")
         return 2
     }
     let op = args[0].clone()
     let cfg = args[1].clone()
     try {
         let resource: model.Resource = std.json.decode(cfg)?
+        let prev: Option<model.Resource> = if args.len() > 2 {
+            Option.Some(std.json.decode(args[2].clone())?)
+        } else {
+            Option.None
+        }
         let resp = if op == "exists" {
             aws.Resp { exists: do_exists(resource)? }
         } else if op == "apply" {
-            aws.Resp { output: do_apply(resource)? }
+            aws.Resp { output: do_apply(resource, prev)? }
         } else if op == "destroy" {
             aws.Resp { output: do_destroy(resource)? }
         } else {

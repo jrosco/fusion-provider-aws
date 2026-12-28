@@ -81,15 +81,25 @@ fn pab_xml(pab: model.PublicAccessBlock) -> str {
 
 // --- HTTP helpers ------------------------------------------------------------
 
-fn do_put(bucket: str, reg: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock, sub: str, body: str) -> str needs { http.Client } fails { aws.AwsError } {
-    let req = aws.s3_request("PUT", bucket, reg, creds, clock, sub, body.clone())
-    let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.put(req.url), req)?.with_text_body(req.body))?
-    if resp.status == 200 || resp.status == 204 {
-        "set $sub for '$bucket'\n"
-    } else {
+fn do_put(bucket: str, reg: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock, sub: str, body: str) -> str needs { http.Client, std.sys.Clock } fails { aws.AwsError } {
+    let attempt: u64 = 0
+    while attempt < 6 {
+        let req = aws.s3_request("PUT", bucket, reg, creds, clock, sub, body.clone())
+        let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.put(req.url), req)?.with_text_body(req.body))?
+        if resp.status == 200 || resp.status == 204 {
+            return "set $sub for '$bucket'\n"
+        }
         let detail = resp.text() catch { _ => "" }
-        fail aws.AwsError { why: "$sub '$bucket': HTTP ${resp.status}\n$detail" }
+        // IAM is eventually consistent: a policy referencing a just-created role can
+        // fail with "Invalid principal in policy" until the role propagates. Retry.
+        if detail.contains("Invalid principal in policy") && attempt < 5 {
+            std.sys.Clock.sleep(std.time.seconds(5))
+            attempt += 1
+        } else {
+            fail aws.AwsError { why: "$sub '$bucket': HTTP ${resp.status}\n$detail" }
+        }
     }
+    fail aws.AwsError { why: "$sub '$bucket': still failing after retries\n" }
 }
 
 fn bucket_exists(bucket: str, reg: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock) -> bool needs { http.Client } fails { aws.AwsError } {
@@ -118,13 +128,29 @@ pub fn do_exists(r: model.Resource) -> bool needs { http.Client, std.sys.Clock, 
     }
 }
 
-pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+// Previous sub-resource values, used to apply only what changed (diff-aware apply).
+struct PrevBucket {
+    versioning: Option<str>,
+    lifecycle: Option<Vec<model.LifecycleRule>>,
+    policy: Option<model.PolicyDocument>,
+    encryption: Option<str>,
+    kms_key_id: Option<str>,
+    tags: Option<Vec<model.Tag>>,
+    public_access_block: Option<model.PublicAccessBlock>,
+}
+
+pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
     match r {
         .Bucket { name, reg, versioning, lifecycle, policy, encryption, kms_key_id, tags, public_access_block } => {
             validate_bucket(reg, versioning, encryption)?
             let creds = aws.read_creds()?
             let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
             let out = ""
+
+            let pb = match prev {
+                .Some(model.Resource.Bucket { versioning, lifecycle, policy, encryption, kms_key_id, tags, public_access_block, .. }) => PrevBucket { versioning: versioning.clone(), lifecycle: lifecycle.clone(), policy: policy.clone(), encryption: encryption.clone(), kms_key_id: kms_key_id.clone(), tags: tags.clone(), public_access_block: public_access_block.clone() },
+                _ => PrevBucket { versioning: .None, lifecycle: .None, policy: .None, encryption: .None, kms_key_id: .None, tags: .None, public_access_block: .None },
+            }
 
             // 1. create the bucket if it doesn't exist yet
             if !bucket_exists(name, reg, creds, clock)? {
@@ -139,34 +165,31 @@ pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, st
                 }
             }
 
-            // 2. apply each configured sub-resource
-            match versioning {
-                .Some(v) => out.push(do_put(name, reg, creds, clock, "versioning", versioning_xml(v))?),
-                .None => (),
+            // 2. apply only the sub-resources that changed
+            if versioning != pb.versioning {
+                match versioning { .Some(v) => out.push(do_put(name, reg, creds, clock, "versioning", versioning_xml(v))?), .None => () }
             }
-            match lifecycle {
-                .Some(rules) => out.push(do_put(name, reg, creds, clock, "lifecycle", lifecycle_xml(rules))?),
-                .None => (),
+            if lifecycle != pb.lifecycle {
+                match lifecycle { .Some(rules) => out.push(do_put(name, reg, creds, clock, "lifecycle", lifecycle_xml(rules))?), .None => () }
             }
-            match policy {
-                .Some(doc) => {
-                    aws.verify_policy(doc)?
-                    let pj = aws.build_policy(doc, creds, clock)?
-                    out.push(do_put(name, reg, creds, clock, "policy", pj)?)
+            if policy != pb.policy {
+                match policy {
+                    .Some(doc) => {
+                        aws.verify_policy(doc)?
+                        let pj = aws.build_policy(doc, creds, clock)?
+                        out.push(do_put(name, reg, creds, clock, "policy", pj)?)
+                    }
+                    .None => (),
                 }
-                .None => (),
             }
-            match encryption {
-                .Some(e) => out.push(do_put(name, reg, creds, clock, "encryption", encryption_xml(e, kms_key_id))?),
-                .None => (),
+            if encryption != pb.encryption || kms_key_id != pb.kms_key_id {
+                match encryption { .Some(e) => out.push(do_put(name, reg, creds, clock, "encryption", encryption_xml(e, kms_key_id))?), .None => () }
             }
-            match tags {
-                .Some(t) => out.push(do_put(name, reg, creds, clock, "tagging", tagging_xml(t))?),
-                .None => (),
+            if tags != pb.tags {
+                match tags { .Some(t) => out.push(do_put(name, reg, creds, clock, "tagging", tagging_xml(t))?), .None => () }
             }
-            match public_access_block {
-                .Some(p) => out.push(do_put(name, reg, creds, clock, "publicAccessBlock", pab_xml(p))?),
-                .None => (),
+            if public_access_block != pb.public_access_block {
+                match public_access_block { .Some(p) => out.push(do_put(name, reg, creds, clock, "publicAccessBlock", pab_xml(p))?), .None => () }
             }
 
             if out.is_empty() { "bucket '$name' up to date\n" } else { out }
