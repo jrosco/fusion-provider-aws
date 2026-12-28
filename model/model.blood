@@ -106,7 +106,7 @@ pub fn stamp(r: Resource) -> Stamped {
 }
 
 /// Stamp a resource that depends on other resources (by id) being applied first.
-pub fn stamp_depends(r: Resource, depends_on: Vec<str>) -> Stamped {
+pub fn stamp_depends(r: Resource, move depends_on: Vec<str>) -> Stamped {
     Stamped { id: id(r), provider: provider(r), config: std.json.encode(r), depends_on }
 }
 
