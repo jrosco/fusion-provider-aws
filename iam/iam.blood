@@ -33,6 +33,15 @@ fn create_role_body(name: str, trust: str, path: Option<str>) -> str {
     b
 }
 
+fn update_assume_role_policy_body(name: str, trust: str) -> str {
+    let b = "Action=UpdateAssumeRolePolicy&RoleName="
+    b.push(aws.url_encode(name))
+    b.push("&PolicyDocument=")
+    b.push(aws.url_encode(trust))
+    b.push("&Version=2010-05-08")
+    b
+}
+
 fn put_role_policy_body(name: str, policy_name: str, doc: str) -> str {
     let b = "Action=PutRolePolicy&RoleName="
     b.push(aws.url_encode(name))
@@ -96,6 +105,10 @@ pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { 
             aws.verify_policy(assume_role_policy)?
             let trust = aws.build_policy(assume_role_policy, creds, clock)?
 
+            let prev_trust: Option<model.PolicyDocument> = match prev {
+                .Some(model.Resource.IamRole { assume_role_policy: pt, .. }) => Option.Some(pt.clone()),
+                _ => Option.None,
+            }
             let prev_policy: Option<model.PolicyDocument> = match prev {
                 .Some(model.Resource.IamRole { policy: pp, .. }) => pp.clone(),
                 _ => Option.None,
@@ -114,9 +127,24 @@ pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { 
                         fail aws.AwsError { why: "CreateRole '$name': HTTP ${resp.status}\n$detail" }
                     }
                 }
+            } else {
+                // 2. trust policy changed — update it
+                let trust_changed = match prev_trust {
+                    .Some(pt) => assume_role_policy != pt,
+                    .None => false,
+                }
+                if trust_changed {
+                    let resp = iam_post(update_assume_role_policy_body(name, trust), creds, clock)?
+                    if resp.status == 200 {
+                        out.push("updated trust policy on '$name'\n")
+                    } else {
+                        let detail = resp.text() catch { _ => "" }
+                        fail aws.AwsError { why: "UpdateAssumeRolePolicy '$name': HTTP ${resp.status}\n$detail" }
+                    }
+                }
             }
 
-            // 2. inline permission policy (only if changed)
+            // 3. inline permission policy (only if changed)
             if policy != prev_policy {
                 match policy {
                     .Some(doc) => {
