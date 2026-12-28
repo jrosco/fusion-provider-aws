@@ -93,9 +93,12 @@ pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, st
             let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
             let out = ""
 
+            aws.verify_policy(assume_role_policy)?
+            let trust = aws.build_policy(assume_role_policy, creds, clock)?
+
             // 1. create the role if it doesn't exist yet
             if !role_exists(name, creds, clock)? {
-                let resp = iam_post(create_role_body(name, assume_role_policy, path), creds, clock)?
+                let resp = iam_post(create_role_body(name, trust, path), creds, clock)?
                 if resp.status == 200 {
                     out.push("created role '$name'\n")
                 } else {

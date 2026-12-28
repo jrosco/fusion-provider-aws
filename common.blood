@@ -395,8 +395,10 @@ fn build_principal(s: model.PolicyStatement, acct: str) -> str {
 fn build_statement(s: model.PolicyStatement, acct: str) -> str {
     let out = "{\"Effect\":\"${s.effect}\",\"Action\":"
     out.push(json_string_array(s.actions, acct))
-    out.push(",\"Resource\":")
-    out.push(json_string_array(s.resources, acct))
+    if s.resources.len() > 0 {
+        out.push(",\"Resource\":")
+        out.push(json_string_array(s.resources, acct))
+    }
     out.push(build_principal(s, acct))
     out.push("}")
     out
@@ -431,9 +433,6 @@ pub fn verify_policy(doc: model.PolicyDocument) fails { AwsError } {
         }
         if s.actions.len() == 0 {
             fail AwsError { why: "policy: statement must list at least one action" }
-        }
-        if s.resources.len() == 0 {
-            fail AwsError { why: "policy: statement must list at least one resource" }
         }
     }
 }
