@@ -1,0 +1,171 @@
+namespace aws.iam
+
+// The IAM Role resource. IAM is the global Query API: form-encoded POST bodies to
+// iam.amazonaws.com, XML responses, and the error CODE (not the HTTP status) is how you
+// tell a missing role apart from a real failure. Everything generic lives in `aws`
+// (common.blood); this file only knows about roles.
+
+// A role is created with a trust policy and, optionally, an inline permission policy.
+// Both policy documents are JSON strings, URL-encoded into the form body; the inline
+// policy is stored under a deterministic name so apply/destroy stay idempotent.
+
+fn inline_policy_name(name: str) -> str {
+    "$name-fusion-policy"
+}
+
+fn role_name_body(action: str, name: str) -> str {
+    let b = "Action=$action&RoleName="
+    b.push(aws.url_encode(name))
+    b.push("&Version=2010-05-08")
+    b
+}
+
+fn create_role_body(name: str, trust: str, path: Option<str>) -> str {
+    let b = "Action=CreateRole&RoleName="
+    b.push(aws.url_encode(name))
+    b.push("&AssumeRolePolicyDocument=")
+    b.push(aws.url_encode(trust))
+    match path {
+        .Some(p) => { b.push("&Path="); b.push(aws.url_encode(p)) }
+        .None => (),
+    }
+    b.push("&Version=2010-05-08")
+    b
+}
+
+fn put_role_policy_body(name: str, policy_name: str, doc: str) -> str {
+    let b = "Action=PutRolePolicy&RoleName="
+    b.push(aws.url_encode(name))
+    b.push("&PolicyName=")
+    b.push(aws.url_encode(policy_name))
+    b.push("&PolicyDocument=")
+    b.push(aws.url_encode(doc))
+    b.push("&Version=2010-05-08")
+    b
+}
+
+fn delete_role_policy_body(name: str, policy_name: str) -> str {
+    let b = "Action=DeleteRolePolicy&RoleName="
+    b.push(aws.url_encode(name))
+    b.push("&PolicyName=")
+    b.push(aws.url_encode(policy_name))
+    b.push("&Version=2010-05-08")
+    b
+}
+
+// POST a form body to IAM, return the raw response (status + XML text).
+fn iam_post(move body: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock) -> http.ClientResponse needs { http.Client } fails { aws.AwsError } {
+    let req = aws.iam_request(move body, creds, clock)
+    aws.s3_execute(aws.with_aws_headers(http.ClientRequest.post(req.url), req)?.with_text_body(req.body))?
+}
+
+fn role_exists(name: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock) -> bool needs { http.Client } fails { aws.AwsError } {
+    let resp = iam_post(role_name_body("GetRole", name), creds, clock)?
+    if resp.status == 200 {
+        true
+    } else {
+        let detail = resp.text() catch { _ => "" }
+        if detail.contains("NoSuchEntity") {
+            false
+        } else {
+            fail aws.AwsError { why: "GetRole '$name': HTTP ${resp.status}\n$detail" }
+        }
+    }
+}
+
+// --- the protocol ops ----------------------------------------------------------
+
+pub fn do_exists(r: model.Resource) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    match r {
+        .IamRole { name, .. } => {
+            let creds = aws.read_creds()?
+            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+            role_exists(name, creds, clock)?
+        }
+        _ => fail aws.AwsError { why: "not an IAM resource" },
+    }
+}
+
+pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    match r {
+        .IamRole { name, assume_role_policy, policy, path } => {
+            let creds = aws.read_creds()?
+            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+            let out = ""
+
+            // 1. create the role if it doesn't exist yet
+            if !role_exists(name, creds, clock)? {
+                let resp = iam_post(create_role_body(name, assume_role_policy, path), creds, clock)?
+                if resp.status == 200 {
+                    out.push("created role '$name'\n")
+                } else {
+                    let detail = resp.text() catch { _ => "" }
+                    if detail.contains("EntityAlreadyExists") {
+                        out.push("role '$name' already exists\n")
+                    } else {
+                        fail aws.AwsError { why: "CreateRole '$name': HTTP ${resp.status}\n$detail" }
+                    }
+                }
+            }
+
+            // 2. inline permission policy (idempotent — PutRolePolicy overwrites)
+            match policy {
+                .Some(doc) => {
+                    let pn = inline_policy_name(name)
+                    let resp = iam_post(put_role_policy_body(name, pn, doc), creds, clock)?
+                    if resp.status == 200 {
+                        out.push("set inline policy '$pn' on '$name'\n")
+                    } else {
+                        let detail = resp.text() catch { _ => "" }
+                        fail aws.AwsError { why: "PutRolePolicy '$name': HTTP ${resp.status}\n$detail" }
+                    }
+                }
+                .None => (),
+            }
+
+            if out.is_empty() { "role '$name' up to date\n" } else { out }
+        }
+        _ => fail aws.AwsError { why: "not an IAM resource" },
+    }
+}
+
+pub fn do_destroy(r: model.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    match r {
+        .IamRole { name, .. } => {
+            let creds = aws.read_creds()?
+            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+
+            // inline policy first (idempotent — NoSuchEntity means "already gone")
+            let rp = iam_post(delete_role_policy_body(name, inline_policy_name(name)), creds, clock)?
+            let d1 = rp.text() catch { _ => "" }
+            if rp.status != 200 && !d1.contains("NoSuchEntity") {
+                fail aws.AwsError { why: "DeleteRolePolicy '$name': HTTP ${rp.status}\n$d1" }
+            }
+
+            let rr = iam_post(role_name_body("DeleteRole", name), creds, clock)?
+            let d2 = rr.text() catch { _ => "" }
+            if rr.status == 200 || d2.contains("NoSuchEntity") {
+                "deleted role '$name'\n"
+            } else {
+                fail aws.AwsError { why: "DeleteRole '$name': HTTP ${rr.status}\n$d2" }
+            }
+        }
+        _ => fail aws.AwsError { why: "not an IAM resource" },
+    }
+}
+
+// --- tests -----------------------------------------------------------------
+
+test "create_role_body blends action, name, trust and version" {
+    let b = create_role_body("my-role", "{\"Version\":\"2012-10-17\"}", Option.None)
+    assert b.contains("Action=CreateRole")
+    assert b.contains("RoleName=my-role")
+    assert b.contains("AssumeRolePolicyDocument=")
+    assert b.contains("Version=2010-05-08")
+}
+
+test "url_encode percent-encodes a JSON policy" {
+    let e = aws.url_encode("{\"a\": \"b\"}")
+    assert !e.contains("{")
+    assert !e.contains("\"")
+}

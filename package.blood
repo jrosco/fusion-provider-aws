@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "aws.main"
     deps: [
-        Dep { name: "model", source: .Git { url: "https://github.com/jrosco/fusion-model.git", tag: "v0.2.0" }, caps: [.Stdio] }
+        Dep { name: "model", source: .Git { url: "https://github.com/jrosco/fusion-model.git", tag: "v0.3.0" }, caps: [.Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [

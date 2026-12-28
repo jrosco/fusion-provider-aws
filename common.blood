@@ -238,6 +238,65 @@ pub fn s3_execute(move request: http.ClientRequest) -> http.ClientResponse needs
     }
 }
 
+// --- IAM / generic form-encoded request building -------------------------------
+
+/// Percent-encode a value for an `application/x-www-form-urlencoded` body.
+pub fn url_encode(x: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, x, std.enc.PercentSet.Form)
+    out
+}
+
+/// A signed request for services that sign `content-type` (not `content-md5`) and post
+/// form bodies — IAM, STS, the EC2 Query API, etc. (`S3Request` is the XML-flavoured one.)
+pub struct AwsRequest {
+    url: str,
+    authorization: str,
+    content_type: Option<str>,
+    x_amz_date: str,
+    x_amz_content_sha256: str,
+    body: str,
+}
+
+/// Build a signed IAM request — POST to the global `iam.amazonaws.com`, always us-east-1.
+pub fn iam_request(move body: str, creds: AwsCreds, clock: Sigv4Clock) -> AwsRequest {
+    let host = "iam.amazonaws.com"
+    let payload_hash = sha256_hex(body)
+    let headers: Vec<Hdr> = [
+        Hdr { name: "host", value: host },
+        Hdr { name: "x-amz-content-sha256", value: payload_hash.clone() },
+        Hdr { name: "x-amz-date", value: clock.amz_date.clone() },
+        Hdr { name: "content-type", value: "application/x-www-form-urlencoded" },
+    ]
+    let creq = canonical_request("POST", "/", "", mut headers, body)
+    let sig = signature(creds.secret_key, clock.date, "us-east-1", "iam", clock.amz_date, creq)
+    let auth = authorization_header(creds.access_key, clock.date, "us-east-1", "iam", "content-type;host;x-amz-content-sha256;x-amz-date", sig)
+    AwsRequest {
+        url: "https://iam.amazonaws.com/",
+        authorization: auth,
+        content_type: .Some("application/x-www-form-urlencoded"),
+        x_amz_date: clock.amz_date.clone(),
+        x_amz_content_sha256: payload_hash,
+        body,
+    }
+}
+
+/// Apply a form-body request's headers (signs `content-type` when present).
+pub fn with_aws_headers(move request: http.ClientRequest, req: AwsRequest) -> http.ClientRequest fails { AwsError } {
+    try {
+        let r = request
+            .with_header("x-amz-date", req.x_amz_date)?
+            .with_header("x-amz-content-sha256", req.x_amz_content_sha256)?
+        let r2 = match req.content_type {
+            .Some(ct) => r.with_header("content-type", ct)?,
+            .None => r,
+        }
+        r2.with_header("authorization", req.authorization)?
+    } catch {
+        _ => fail AwsError { why: "failed to build signed request headers" },
+    }
+}
+
 // --- basic input checks ------------------------------------------------------
 
 /// Require `value` to be one of `allowed`; otherwise a clear error naming the field.

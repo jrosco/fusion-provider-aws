@@ -50,17 +50,20 @@ fn serve() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
 fn route_exists(r: model.Resource) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { AwsError } {
     match r {
         .Bucket { .. } => s3.do_exists(r)?,
+        .IamRole { .. } => iam.do_exists(r)?,
     }
 }
 
 fn route_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { AwsError } {
     match r {
         .Bucket { .. } => s3.do_apply(r)?,
+        .IamRole { .. } => iam.do_apply(r)?,
     }
 }
 
 fn route_destroy(r: model.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { AwsError } {
     match r {
         .Bucket { .. } => s3.do_destroy(r)?,
+        .IamRole { .. } => iam.do_destroy(r)?,
     }
 }

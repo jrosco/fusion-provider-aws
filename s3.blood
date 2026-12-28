@@ -114,6 +114,7 @@ pub fn do_exists(r: model.Resource) -> bool needs { http.Client, std.sys.Clock, 
             let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
             bucket_exists(name, reg, creds, clock)?
         }
+        _ => fail aws.AwsError { why: "not an S3 resource" },
     }
 }
 
@@ -166,6 +167,7 @@ pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, st
 
             if out.is_empty() { "bucket '$name' up to date\n" } else { out }
         }
+        _ => fail aws.AwsError { why: "not an S3 resource" },
     }
 }
 
@@ -185,6 +187,7 @@ pub fn do_destroy(r: model.Resource) -> str needs { http.Client, std.sys.Clock, 
                 fail aws.AwsError { why: "delete '$name': HTTP ${resp.status}\n$detail" }
             }
         }
+        _ => fail aws.AwsError { why: "not an S3 resource" },
     }
 }
 
