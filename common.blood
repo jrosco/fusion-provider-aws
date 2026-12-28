@@ -1,0 +1,306 @@
+namespace aws
+
+// Shared functions for every AWS resource: credentials, SigV4 signing, request
+// building, a generic execute helper, and basic input checks. A new resource file
+// (s3.blood, ec2.blood, …) imports all of this — nothing here is resource-specific.
+
+@derive(Show, Eq)
+pub struct AwsError {
+    why: str,
+}
+
+// Protocol response (must match what the engine expects).
+@derive(std.Json)
+pub struct Resp {
+    ok: bool = true,
+    exists: bool = false,
+    output: str = "",
+    why: str = "",
+}
+
+// --- AWS SigV4 signing (proven byte-exact against the AWS test vector) -----
+
+pub struct Hdr {
+    name: str,
+    value: str,
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.text.to_hex(std.crypto.sha256(data).to_vec())
+}
+
+/// Content-MD5 (base64 MD5) — required by S3 on some PUTs (tagging, policy, lifecycle).
+fn content_md5(body: str) -> str {
+    std.enc.base64_str(std.crypto.md5(body).to_vec(), std.enc.Base64.Standard)
+}
+
+pub fn canonical_request(method: str, uri: str, query: str, mut headers: Vec<Hdr>, payload: [u8]) -> str {
+    headers.sort_by { a, b => a.name.cmp(b.name) }
+    let body = ""
+    body.push(method)
+    body.push("\n")
+    body.push(uri)
+    body.push("\n")
+    body.push(query)
+    body.push("\n")
+    for h in headers {
+        body.push(h.name)
+        body.push(":")
+        body.push(h.value)
+        body.push("\n")
+    }
+    body.push("\n")
+    let names = []
+    for h in headers {
+        names.push(h.name.clone())
+    }
+    body.push(std.text.join(names, ";"))
+    body.push("\n")
+    body.push(sha256_hex(payload))
+    body
+}
+
+fn sig_key(secret_key: str, date: str, reg: str, svc: str) -> [u8; 32] {
+    let k_date = std.crypto.hmac_sha256("AWS4$secret_key", date)
+    let k_region = std.crypto.hmac_sha256(k_date, reg)
+    let k_service = std.crypto.hmac_sha256(k_region, svc)
+    std.crypto.hmac_sha256(k_service, "aws4_request")
+}
+
+pub fn signature(secret_key: str, date: str, reg: str, svc: str, amz_date: str, creq: str) -> str {
+    let scope = "$date/$reg/$svc/aws4_request"
+    let sts = ""
+    sts.push("AWS4-HMAC-SHA256\n")
+    sts.push(amz_date)
+    sts.push("\n")
+    sts.push(scope)
+    sts.push("\n")
+    sts.push(sha256_hex(creq))
+    let key = sig_key(secret_key, date, reg, svc)
+    std.text.to_hex(std.crypto.hmac_sha256(key, sts).to_vec())
+}
+
+pub fn authorization_header(access_key: str, date: str, reg: str, svc: str, signed_headers: str, sig: str) -> str {
+    "AWS4-HMAC-SHA256 Credential=$access_key/$date/$reg/$svc/aws4_request, SignedHeaders=$signed_headers, Signature=$sig"
+}
+
+// --- UTC timestamp -> SigV4 date strings ----------------------------------
+
+pub struct Sigv4Clock {
+    date: str,
+    amz_date: str,
+}
+
+fn pad(n: u64, width: u64) -> str {
+    let s = std.text.show(n)
+    let out = ""
+    let k = s.len()
+    if width > k {
+        for _ in 0..(width - k) { out.push("0") }
+    }
+    out.push(s)
+    out
+}
+
+pub fn civil_to_sigv4(ns: i64) -> Sigv4Clock {
+    let secs = ns / 1_000_000_000
+    let days = secs / 86400
+    let sod = secs % 86400
+    let d = std.time.civil_from_days(days)
+    let hour = (sod / 3600).to_u64()
+    let minute = ((sod % 3600) / 60).to_u64()
+    let second = (sod % 60).to_u64()
+    let date = ""
+    date.push(pad(d.year.to_u64(), 4))
+    date.push(pad(d.month.to_u64(), 2))
+    date.push(pad(d.day.to_u64(), 2))
+    let amz = date.clone()
+    amz.push("T")
+    amz.push(pad(hour, 2))
+    amz.push(pad(minute, 2))
+    amz.push(pad(second, 2))
+    amz.push("Z")
+    Sigv4Clock { date, amz_date: amz }
+}
+
+// --- AWS credential loading (~/.aws/credentials) --------------------------
+
+pub struct AwsCreds {
+    access_key: str,
+    secret_key: str,
+}
+
+fn extract_value(line: str) -> str {
+    let parts = line.split("=")
+    if parts.len() >= 2 { parts[1].trim().clone() } else { "" }
+}
+
+pub fn parse_creds(text: str) -> Option<AwsCreds> {
+    let access = ""
+    let secret = ""
+    let in_default = false
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("[") {
+            in_default = t == "[default]"
+        } else if in_default {
+            if t.starts_with("aws_access_key_id") {
+                access = extract_value(t)
+            } else if t.starts_with("aws_secret_access_key") {
+                secret = extract_value(t)
+            }
+        }
+    }
+    if access.is_empty() || secret.is_empty() { return .None }
+    .Some(AwsCreds { access_key: access, secret_key: secret })
+}
+
+pub fn read_creds() -> AwsCreds needs { std.sys.Fs, std.sys.Env } fails { AwsError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = std.path.join(home, ".aws/credentials")
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail AwsError { why: "cannot check ~/.aws/credentials" },
+    }
+    if !exists {
+        fail AwsError { why: "no AWS credentials file at ~/.aws/credentials" }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail AwsError { why: "cannot read ~/.aws/credentials" },
+        std.Malformed { .. } => fail AwsError { why: "~/.aws/credentials is not valid UTF-8" },
+    }
+    parse_creds(text) ?? fail AwsError { why: "could not parse credentials (is [default] present?)" }
+}
+
+// --- signed request building (generalized to subresources) -----------------
+
+pub struct S3Request {
+    url: str,
+    host: str,
+    authorization: str,
+    x_amz_date: str,
+    x_amz_content_sha256: str,
+    content_md5: str,
+    body: str,
+}
+
+/// Build a signed S3 request. `subresource` is "" for the bucket itself, or one of
+/// "versioning", "lifecycle", "policy", "encryption", "tagging", "publicAccessBlock", "acl".
+pub fn s3_request(method: str, bucket: str, reg: str, creds: AwsCreds, clock: Sigv4Clock, subresource: str, move body: str) -> S3Request {
+    let host = "$bucket.s3.$reg.amazonaws.com"
+    let query = subresource
+    let uri = "/"
+    let url = if query.is_empty() { "https://$host/" } else { "https://$host/?$query" }
+    // S3 sub-resources are query params with no value; SigV4 canonicalizes them as "key=".
+    let canonical_query = if query.is_empty() { "" } else { "$query=" }
+    let payload_hash = sha256_hex(body)
+    let md5 = content_md5(body)
+    let headers: Vec<Hdr> = [
+        Hdr { name: "host", value: host.clone() },
+        Hdr { name: "x-amz-content-sha256", value: payload_hash.clone() },
+        Hdr { name: "x-amz-date", value: clock.amz_date.clone() },
+        Hdr { name: "content-md5", value: md5.clone() },
+    ]
+    let creq = canonical_request(method, uri, canonical_query, mut headers, body)
+    let sig = signature(creds.secret_key, clock.date, reg, "s3", clock.amz_date, creq)
+    let auth = authorization_header(creds.access_key, clock.date, reg, "s3", "content-md5;host;x-amz-content-sha256;x-amz-date", sig)
+    S3Request {
+        url,
+        host,
+        authorization: auth,
+        x_amz_date: clock.amz_date.clone(),
+        x_amz_content_sha256: payload_hash,
+        content_md5: md5,
+        body,
+    }
+}
+
+/// Never set `Host` by hand — `pkg/http` fills it from the URL authority.
+pub fn with_s3_headers(move request: http.ClientRequest, req: S3Request) -> http.ClientRequest fails { AwsError } {
+    try {
+        request
+            .with_header("x-amz-date", req.x_amz_date)?
+            .with_header("x-amz-content-sha256", req.x_amz_content_sha256)?
+            .with_header("content-md5", req.content_md5)?
+            .with_header("authorization", req.authorization)?
+    } catch {
+        _ => fail AwsError { why: "failed to build signed request headers" },
+    }
+}
+
+/// Run any pre-built request and return the response, mapping transport errors to
+/// `AwsError`. This is the shared "execute one signed call" every resource uses.
+pub fn s3_execute(move request: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { AwsError } {
+    try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Response { status, .. } => fail AwsError { why: "HTTP $status from AWS" },
+        http.ClientError.Request { url, .. } => fail AwsError { why: "request to $url failed" },
+    }
+}
+
+// --- basic input checks ------------------------------------------------------
+
+/// Require `value` to be one of `allowed`; otherwise a clear error naming the field.
+pub fn require_enum(value: str, label: str, allowed: Vec<str>) fails { AwsError } {
+    for a in allowed {
+        if value == a { return }
+    }
+    fail AwsError { why: "'$label' must be one of [${std.text.join(allowed, ", ")}], got '$value'" }
+}
+
+// --- tests -----------------------------------------------------------------
+
+test "reproduces the AWS SigV4 IAM worked example" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let headers: Vec<Hdr> = [
+        Hdr { name: "content-type", value: "application/x-www-form-urlencoded; charset=utf-8" },
+        Hdr { name: "host", value: "iam.amazonaws.com" },
+        Hdr { name: "x-amz-date", value: "20150830T123600Z" },
+    ]
+    let creq = canonical_request("GET", "/", "Action=ListUsers&Version=2010-05-08", mut headers, "")
+
+    assert sha256_hex(creq) == "f536975d06c0309214f805bb90ccff089219ecd68b2577efef23edd43b7e1a59"
+
+    let key_hex = std.text.to_hex(sig_key("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20150830", "us-east-1", "iam").to_vec())
+    assert key_hex == "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9"
+
+    let sig = signature("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20150830", "us-east-1", "iam", "20150830T123600Z", creq)
+    assert sig == "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
+
+    let auth = authorization_header("AKIDEXAMPLE", "20150830", "us-east-1", "iam", "content-type;host;x-amz-date", sig)
+    assert auth.contains("Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request")
+    assert auth.contains("Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7")
+}
+
+test "converts UTC nanoseconds to SigV4 date strings" {
+    let midnight = civil_to_sigv4(1_577_836_800_000_000_000)
+    assert midnight.date == "20200101"
+    assert midnight.amz_date == "20200101T000000Z"
+
+    let later = civil_to_sigv4(1_577_840_523_000_000_000)
+    assert later.date == "20200101"
+    assert later.amz_date == "20200101T010203Z"
+}
+
+test "parses ~/.aws/credentials [default] section" {
+    let text = "[default]\naws_access_key_id = AKIDEXAMPLE\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY\n"
+    let c = parse_creds(text) ?? AwsCreds { access_key: "bogus", secret_key: "bogus" }
+    assert c.access_key == "AKIDEXAMPLE"
+    assert c.secret_key == "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+
+    assert parse_creds("no keys here") is .None
+}
+
+test "s3_request builds a signed subresource request" {
+    let creds = AwsCreds { access_key: "AKIDEXAMPLE", secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" }
+    let clock = civil_to_sigv4(1_577_836_800_000_000_000)
+
+    let base = s3_request("PUT", "my-bucket", "ap-southeast-2", creds, clock, "", "x")
+    assert base.url == "https://my-bucket.s3.ap-southeast-2.amazonaws.com/"
+
+    let ver = s3_request("PUT", "my-bucket", "ap-southeast-2", creds, clock, "versioning", "<VersioningConfiguration/>")
+    assert ver.url == "https://my-bucket.s3.ap-southeast-2.amazonaws.com/?versioning"
+    assert ver.x_amz_content_sha256 == sha256_hex("<VersioningConfiguration/>")
+    assert ver.authorization.contains("SignedHeaders=content-md5;host;x-amz-content-sha256;x-amz-date")
+}

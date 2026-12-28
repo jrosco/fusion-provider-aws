@@ -1,0 +1,248 @@
+namespace aws.s3
+
+// The S3 bucket resource — the create/exists/delete core plus every sub-resource
+// configuration the bucket supports. Everything generic lives in `aws` (common.blood);
+// this file only knows about buckets. A new resource (ec2, dynamodb, …) is a sibling.
+
+fn bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+// --- XML bodies (S3's own formats) -------------------------------------------
+
+fn create_bucket_body(reg: str) -> str {
+    if reg == "us-east-1" {
+        ""
+    } else {
+        "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>$reg</LocationConstraint></CreateBucketConfiguration>"
+    }
+}
+
+fn versioning_xml(status: str) -> str {
+    "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>$status</Status></VersioningConfiguration>"
+}
+
+fn lifecycle_xml(rules: Vec<model.LifecycleRule>) -> str {
+    let out = "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    for r in rules {
+        out.push("<Rule>")
+        // S3 LifecycleConfiguration V2 element order: Expiration, Filter, ID, Status, Transition
+        match r.expiration_days {
+            .Some(d) => out.push("<Expiration><Days>${d}</Days></Expiration>"),
+            .None => (),
+        }
+        out.push("<Filter></Filter>")
+        out.push("<ID>${r.id}</ID>")
+        out.push(if r.enabled { "<Status>Enabled</Status>" } else { "<Status>Disabled</Status>" })
+        match r.transition_days {
+            .Some(d) => {
+                out.push("<Transition>")
+                out.push("<Days>${d}</Days>")
+                match r.transition_storage {
+                    .Some(sc) => out.push("<StorageClass>${sc}</StorageClass>"),
+                    .None => out.push("<StorageClass>GLACIER</StorageClass>"),
+                }
+                out.push("</Transition>")
+            }
+            .None => (),
+        }
+        out.push("</Rule>")
+    }
+    out.push("</LifecycleConfiguration>")
+    out
+}
+
+fn encryption_xml(algo: str, kms: Option<str>) -> str {
+    let rule = match kms {
+        .Some(key) => "<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>${algo}</SSEAlgorithm><KMSMasterKeyID>${key}</KMSMasterKeyID></ApplyServerSideEncryptionByDefault></Rule>",
+        .None => "<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>${algo}</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule>",
+    }
+    "<ServerSideEncryptionConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">${rule}</ServerSideEncryptionConfiguration>"
+}
+
+fn tagging_xml(tags: Vec<model.Tag>) -> str {
+    let out = "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet>"
+    for t in tags {
+        out.push("<Tag><Key>${t.key}</Key><Value>${t.value}</Value></Tag>")
+    }
+    out.push("</TagSet></Tagging>")
+    out
+}
+
+fn pab_xml(pab: model.PublicAccessBlock) -> str {
+    let out = "<PublicAccessBlockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    out.push("<BlockPublicAcls>${bool_str(pab.block_public_acls)}</BlockPublicAcls>")
+    out.push("<IgnorePublicAcls>${bool_str(pab.ignore_public_acls)}</IgnorePublicAcls>")
+    out.push("<BlockPublicPolicy>${bool_str(pab.block_public_policy)}</BlockPublicPolicy>")
+    out.push("<RestrictPublicBuckets>${bool_str(pab.restrict_public_buckets)}</RestrictPublicBuckets>")
+    out.push("</PublicAccessBlockConfiguration>")
+    out
+}
+
+// --- HTTP helpers ------------------------------------------------------------
+
+fn do_put(bucket: str, reg: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock, sub: str, body: str) -> str needs { http.Client } fails { aws.AwsError } {
+    let req = aws.s3_request("PUT", bucket, reg, creds, clock, sub, body.clone())
+    let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.put(req.url), req)?.with_text_body(req.body))?
+    if resp.status == 200 || resp.status == 204 {
+        "set $sub for '$bucket'\n"
+    } else {
+        let detail = resp.text() catch { _ => "" }
+        fail aws.AwsError { why: "$sub '$bucket': HTTP ${resp.status}\n$detail" }
+    }
+}
+
+fn bucket_exists(bucket: str, reg: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock) -> bool needs { http.Client } fails { aws.AwsError } {
+    let req = aws.s3_request("HEAD", bucket, reg, creds, clock, "", "")
+    let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.head(req.url), req)?)?
+    if resp.status == 200 {
+        true
+    } else if resp.status == 404 {
+        false
+    } else {
+        let detail = resp.text() catch { _ => "" }
+        fail aws.AwsError { why: "check '$bucket': HTTP ${resp.status}\n$detail" }
+    }
+}
+
+// --- the protocol ops ----------------------------------------------------------
+
+pub fn do_exists(r: model.Resource) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    match r {
+        .Bucket { name, reg, .. } => {
+            let creds = aws.read_creds()?
+            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+            bucket_exists(name, reg, creds, clock)?
+        }
+    }
+}
+
+pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    match r {
+        .Bucket { name, reg, versioning, lifecycle, policy, encryption, kms_key_id, tags, public_access_block } => {
+            validate_bucket(reg, versioning, encryption)?
+            let creds = aws.read_creds()?
+            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+            let out = ""
+
+            // 1. create the bucket if it doesn't exist yet
+            if !bucket_exists(name, reg, creds, clock)? {
+                let body = create_bucket_body(reg)
+                let req = aws.s3_request("PUT", name, reg, creds, clock, "", body)
+                let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.put(req.url), req)?.with_text_body(req.body))?
+                if resp.status == 200 || resp.status == 409 {
+                    out.push("created bucket '$name' ($reg)\n")
+                } else {
+                    let detail = resp.text() catch { _ => "" }
+                    fail aws.AwsError { why: "create '$name': HTTP ${resp.status}\n$detail" }
+                }
+            }
+
+            // 2. apply each configured sub-resource
+            match versioning {
+                .Some(v) => out.push(do_put(name, reg, creds, clock, "versioning", versioning_xml(v))?),
+                .None => (),
+            }
+            match lifecycle {
+                .Some(rules) => out.push(do_put(name, reg, creds, clock, "lifecycle", lifecycle_xml(rules))?),
+                .None => (),
+            }
+            match policy {
+                .Some(p) => out.push(do_put(name, reg, creds, clock, "policy", p)?),
+                .None => (),
+            }
+            match encryption {
+                .Some(e) => out.push(do_put(name, reg, creds, clock, "encryption", encryption_xml(e, kms_key_id))?),
+                .None => (),
+            }
+            match tags {
+                .Some(t) => out.push(do_put(name, reg, creds, clock, "tagging", tagging_xml(t))?),
+                .None => (),
+            }
+            match public_access_block {
+                .Some(p) => out.push(do_put(name, reg, creds, clock, "publicAccessBlock", pab_xml(p))?),
+                .None => (),
+            }
+
+            if out.is_empty() { "bucket '$name' up to date\n" } else { out }
+        }
+    }
+}
+
+pub fn do_destroy(r: model.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    match r {
+        .Bucket { name, reg, .. } => {
+            let creds = aws.read_creds()?
+            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+            let req = aws.s3_request("DELETE", name, reg, creds, clock, "", "")
+            let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.delete(req.url), req)?)?
+            if resp.status == 204 {
+                "deleted bucket '$name'\n"
+            } else if resp.status == 404 {
+                "bucket '$name' already gone\n"
+            } else {
+                let detail = resp.text() catch { _ => "" }
+                fail aws.AwsError { why: "delete '$name': HTTP ${resp.status}\n$detail" }
+            }
+        }
+    }
+}
+
+/// Basic input checks shared by this resource's apply path.
+fn validate_bucket(reg: str, versioning: Option<str>, encryption: Option<str>) fails { aws.AwsError } {
+    if reg.is_empty() {
+        fail aws.AwsError { why: "'reg' must not be empty" }
+    }
+    match versioning {
+        .Some(v) => aws.require_enum(v, "versioning", ["Enabled", "Suspended"])?,
+        .None => (),
+    }
+    match encryption {
+        .Some(e) => aws.require_enum(e, "encryption", ["AES256", "aws:kms"])?,
+        .None => (),
+    }
+}
+
+// --- tests -----------------------------------------------------------------
+
+test "versioning_xml wraps the status" {
+    let xml = versioning_xml("Enabled")
+    assert xml.contains("<Status>Enabled</Status>")
+    assert xml.contains("VersioningConfiguration")
+}
+
+test "tagging_xml renders every tag" {
+    let xml = tagging_xml([model.Tag { key: "env", value: "prod" }, model.Tag { key: "team", value: "infra" }])
+    assert xml.contains("<Key>env</Key><Value>prod</Value>")
+    assert xml.contains("<Key>team</Key><Value>infra</Value>")
+}
+
+test "encryption_xml handles SSE-S3 and KMS" {
+    let sse = encryption_xml("AES256", Option.None)
+    assert sse.contains("<SSEAlgorithm>AES256</SSEAlgorithm>")
+    assert !sse.contains("KMSMasterKeyID")
+
+    let kms = encryption_xml("aws:kms", Option.Some("arn:aws:kms:..."))
+    assert kms.contains("<SSEAlgorithm>aws:kms</SSEAlgorithm>")
+    assert kms.contains("<KMSMasterKeyID>arn:aws:kms:...</KMSMasterKeyID>")
+}
+
+test "lifecycle_xml renders expiration and transition" {
+    let xml = lifecycle_xml([model.LifecycleRule {
+        id: "expire30",
+        expiration_days: Option.Some(30),
+        transition_days: Option.Some(7),
+        transition_storage: Option.Some("GLACIER"),
+    }])
+    assert xml.contains("<Expiration><Days>30</Days></Expiration>")
+    assert xml.contains("<Filter></Filter>")
+    assert xml.contains("<Days>7</Days>")
+    assert xml.contains("<StorageClass>GLACIER</StorageClass>")
+}
+
+test "pab_xml renders all four flags" {
+    let xml = pab_xml(model.PublicAccessBlock { block_public_acls: true, restrict_public_buckets: true })
+    assert xml.contains("<BlockPublicAcls>true</BlockPublicAcls>")
+    assert xml.contains("<RestrictPublicBuckets>true</RestrictPublicBuckets>")
+    assert xml.contains("<BlockPublicPolicy>false</BlockPublicPolicy>")
+}
