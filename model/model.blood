@@ -102,11 +102,24 @@ pub fn stamp(r: Resource) -> Stamped {
     Stamped { id: id(r), provider: provider(r), config: std.json.encode(r) }
 }
 
-/// The standard config program entry. Every app delegates its `main` to this, so a
-/// config is just `stack()` — this handles the encode/write/exit-code ceremony.
-pub fn run(stack: Vec<Stamped>) -> u8 needs { std.sys.Stdio } {
+/// A named stack — the config's unit of declaration. The engine scopes state and history
+/// per stack name, so `dev` and `prod` are independent and can share resource ids.
+@derive(std.Json, Eq, Show)
+pub struct Stack {
+    name: str,
+    resources: Vec<Stamped>,
+}
+
+pub fn stack(move name: str, move resources: Vec<Stamped>) -> Stack {
+    Stack { name, resources }
+}
+
+/// The standard config program entry. Every app delegates its `main` to this, so a config
+/// is just `run([ stack("dev", …), stack("prod", …) ])` — this handles the encode/write/
+/// exit-code ceremony.
+pub fn run(stacks: Vec<Stack>) -> u8 needs { std.sys.Stdio } {
     try {
-        std.sys.Stdio.write_out(std.json.encode(stack))?
+        std.sys.Stdio.write_out(std.json.encode(stacks))?
         0
     } catch {
         std.sys.IoError { .. } => 2,
@@ -118,6 +131,13 @@ test "stamp encodes a bucket into the wire shape" {
     assert s.id == "bucket:b"
     assert s.provider == "aws/s3"
     assert s.config.contains("Bucket")
+}
+
+test "stack names a group of resources" {
+    let s = stack("dev", [stamp(Resource.Bucket { name: "b", reg: "us-east-1" })])
+    assert s.name == "dev"
+    assert s.resources.len() == 1
+    assert s.resources[0].id == "bucket:b"
 }
 
 test "config round-trips through Stamped back to a Resource" {
