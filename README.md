@@ -1,30 +1,46 @@
 # fusion-provider-aws
 
-The AWS provider plugin for [fusion](https://github.com/jrosco/fusion) — a standalone binary that
-implements the fusion protocol: `<aws-provider> <op> <config-json>` answers one JSON line on
-stdout.
+The AWS provider for [fusion](https://github.com/jrosco/fusion) — a Blood **workspace** that
+owns both the AWS resource schema and one binary per resource kind.
 
-Backs the `aws` resource kind with **S3 buckets** and **IAM roles**, signed with AWS
-SigV4. Credentials are read from `~/.aws/credentials` (`[default]`), never stored in
-state or config.
+```
+model/     the schema: Resource enum (Bucket, IamRole), PolicyDocument, Stamped + stamp()
+common/    shared AWS plumbing: SigV4, credentials, HTTP, policy build/verify/resolve (namespace `aws`)
+s3/        S3 bucket resource  →  s3-provider binary
+iam/       IAM role resource   →  iam-provider binary
+```
 
-To add a resource: one new `X.blood` module (namespace `aws.X`) plus one `match` arm in
-`main.blood`'s three routers. S3 uses HTTP+XML over its regional endpoint; IAM uses
-form-encoded POST bodies to the global `iam.amazonaws.com` (`us-east-1` signatures,
-`content-type` signed). Both share `common.blood`'s credentials/SigV4/signing helpers.
+Each resource is a self-contained binary. An app that only uses S3 installs only
+`s3-provider`; it never pulls in the IAM binary. The schema stays a single `Resource` enum
+(in `model/`) because `Bucket.policy` references the IAM `PolicyDocument` — the isolation
+is at the binary level.
+
+The engine (`fusion`) is schema-agnostic. It routes on the `provider` field, which the schema
+sets to `aws/s3` (bucket) or `aws/iam` (role), and the plugin manifest maps each to its binary:
+
+```console
+fusion plugin install aws/s3  ./s3-provider
+fusion plugin install aws/iam ./iam-provider
+```
+
+App configs depend on the schema package via a git-tagged subfolder:
+
+```
+Dep { name: "model", source: .Git { url: "…/fusion-provider-aws.git", tag: "v0.6.0", path: "model" }, caps: [.Stdio] }
+```
 
 ## Build
 
 ```console
 blood pkg lock
-blood build aws.main -o ./aws-provider
+blood build s3.main  -o ./s3-provider
+blood build iam.main -o ./iam-provider
 ```
 
-## Install into fusion
+## Adding a resource
 
-```console
-fusion plugin install aws ./aws-provider
-```
+1. A new `foo/` package with its own `main.blood` entry.
+2. A `Foo` variant in `model/Resource` + an `id()`/`provider()`/`describe()` arm.
+3. Register the binary with `fusion plugin install aws/foo …`.
 
-Depends on [fusion-model](https://github.com/jrosco/fusion-model) for the resource schema.
 Written in [Blood](https://github.com/anomalyco/blood).
