@@ -1,0 +1,141 @@
+namespace model
+
+// The resource schema. Config constructs these typed values; providers match them.
+// The engine NEVER sees this type — it carries only the opaque wire view (Stamped).
+
+@derive(std.Json, Eq, Show)
+pub struct LifecycleRule {
+    id: str,
+    enabled: bool = true,
+    expiration_days: Option<u64> = Option.None,
+    transition_days: Option<u64> = Option.None,
+    transition_storage: Option<str> = Option.None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Tag {
+    key: str,
+    value: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PublicAccessBlock {
+    block_public_acls: bool = false,
+    block_public_policy: bool = false,
+    ignore_public_acls: bool = false,
+    restrict_public_buckets: bool = false,
+}
+
+/// One IAM policy statement. `aws_principal` entries are ARNs or `role/<name>` references
+/// (resolved to the account's role ARN by the provider); `{account}` is substituted anywhere.
+@derive(std.Json, Eq, Show)
+pub struct PolicyStatement {
+    effect: str,
+    actions: Vec<str>,
+    resources: Vec<str>,
+    aws_principal: Option<Vec<str>> = Option.None,
+    service_principal: Option<str> = Option.None,
+}
+
+/// An IAM policy document (the typed form of a bucket/role policy — the provider serialises
+/// it to the JSON AWS expects, so the config never hand-writes the JSON).
+@derive(std.Json, Eq, Show)
+pub struct PolicyDocument {
+    version: str = "2012-10-17",
+    statements: Vec<PolicyStatement>,
+}
+
+@derive(std.Json, Eq, Show)
+pub enum Resource {
+    Bucket {
+        name: str,
+        reg: str,
+        versioning: Option<str> = Option.None,
+        lifecycle: Option<Vec<LifecycleRule>> = Option.None,
+        policy: Option<PolicyDocument> = Option.None,
+        encryption: Option<str> = Option.None,
+        kms_key_id: Option<str> = Option.None,
+        tags: Option<Vec<Tag>> = Option.None,
+        public_access_block: Option<PublicAccessBlock> = Option.None,
+    },
+    IamRole {
+        name: str,
+        assume_role_policy: PolicyDocument,
+        policy: Option<PolicyDocument> = Option.None,
+        path: Option<str> = Option.None,
+    },
+}
+
+/// Stable identity, unique within a stack. The engine diffs on this only.
+pub fn id(r: Resource) -> str {
+    match r {
+        .Bucket { name, .. } => "bucket:$name",
+        .IamRole { name, .. } => "role:$name",
+    }
+}
+
+/// Which provider handles this resource kind.
+pub fn provider(r: Resource) -> str {
+    match r {
+        .Bucket { .. } => "aws/s3",
+        .IamRole { .. } => "aws/iam",
+    }
+}
+
+pub fn describe(r: Resource) -> str {
+    match r {
+        .Bucket { name, reg, .. } => "bucket $name ($reg)",
+        .IamRole { name, .. } => "role $name",
+    }
+}
+
+/// The wire view — what the config emits and the engine carries. `config` is the
+/// serialized resource body, opaque to the engine, passed to the provider verbatim.
+@derive(std.Json, Eq, Show)
+pub struct Stamped {
+    id: str,
+    provider: str,
+    config: str,
+}
+
+pub fn stamp(r: Resource) -> Stamped {
+    Stamped { id: id(r), provider: provider(r), config: std.json.encode(r) }
+}
+
+/// The standard config program entry. Every app delegates its `main` to this, so a
+/// config is just `stack()` — this handles the encode/write/exit-code ceremony.
+pub fn run(stack: Vec<Stamped>) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.json.encode(stack))?
+        0
+    } catch {
+        std.sys.IoError { .. } => 2,
+    }
+}
+
+test "stamp encodes a bucket into the wire shape" {
+    let s = stamp(Resource.Bucket { name: "b", reg: "us-east-1" })
+    assert s.id == "bucket:b"
+    assert s.provider == "aws/s3"
+    assert s.config.contains("Bucket")
+}
+
+test "config round-trips through Stamped back to a Resource" {
+    let s = stamp(Resource.Bucket { name: "b", reg: "us-east-1" })
+    let back: Resource = std.json.decode(s.config)?
+    assert back == Resource.Bucket { name: "b", reg: "us-east-1" }
+}
+
+test "a bucket with full config round-trips" {
+    let b = Resource.Bucket {
+        name: "b",
+        reg: "us-east-1",
+        versioning: Option.Some("Enabled"),
+        tags: Option.Some([Tag { key: "env", value: "prod" }]),
+        lifecycle: Option.Some([LifecycleRule { id: "expire", expiration_days: Option.Some(30) }]),
+        public_access_block: Option.Some(PublicAccessBlock { block_public_acls: true }),
+    }
+    let json = std.json.encode(b)
+    let back: Resource = std.json.decode(json)?
+    assert back == b
+}

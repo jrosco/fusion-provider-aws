@@ -1,4 +1,4 @@
-namespace aws.iam
+namespace iam
 
 // The IAM Role resource. IAM is the global Query API: form-encoded POST bodies to
 // iam.amazonaws.com, XML responses, and the error CODE (not the HTTP status) is how you

@@ -1,4 +1,4 @@
-namespace aws.s3
+namespace s3
 
 // The S3 bucket resource — the create/exists/delete core plus every sub-resource
 // configuration the bucket supports. Everything generic lives in `aws` (common.blood);
