@@ -91,15 +91,23 @@ pub fn describe(r: Resource) -> str {
 
 /// The wire view — what the config emits and the engine carries. `config` is the
 /// serialized resource body, opaque to the engine, passed to the provider verbatim.
+/// `depends_on` lists resource ids that must be applied first (e.g. a bucket policy
+/// naming a role depends on that role existing).
 @derive(std.Json, Eq, Show)
 pub struct Stamped {
     id: str,
     provider: str,
     config: str,
+    depends_on: Vec<str> = [],
 }
 
 pub fn stamp(r: Resource) -> Stamped {
-    Stamped { id: id(r), provider: provider(r), config: std.json.encode(r) }
+    Stamped { id: id(r), provider: provider(r), config: std.json.encode(r), depends_on: [] }
+}
+
+/// Stamp a resource that depends on other resources (by id) being applied first.
+pub fn stamp_depends(r: Resource, depends_on: Vec<str>) -> Stamped {
+    Stamped { id: id(r), provider: provider(r), config: std.json.encode(r), depends_on }
 }
 
 /// A named stack — the config's unit of declaration. The engine scopes state and history
