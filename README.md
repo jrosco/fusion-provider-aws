@@ -4,8 +4,14 @@ The AWS provider plugin for [fusion](https://github.com/jrosco/fusion) — a sta
 implements the fusion protocol: `<aws-provider> <op> <config-json>` answers one JSON line on
 stdout.
 
-Backs the `aws` resource kind with **S3 buckets**, signed with AWS SigV4. Credentials are
-read from `~/.aws/credentials` (`[default]`), never stored in state or config.
+Backs the `aws` resource kind with **S3 buckets** and **IAM roles**, signed with AWS
+SigV4. Credentials are read from `~/.aws/credentials` (`[default]`), never stored in
+state or config.
+
+To add a resource: one new `X.blood` module (namespace `aws.X`) plus one `match` arm in
+`main.blood`'s three routers. S3 uses HTTP+XML over its regional endpoint; IAM uses
+form-encoded POST bodies to the global `iam.amazonaws.com` (`us-east-1` signatures,
+`content-type` signed). Both share `common.blood`'s credentials/SigV4/signing helpers.
 
 ## Build
 
