@@ -149,7 +149,11 @@ pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, st
                 .None => (),
             }
             match policy {
-                .Some(p) => out.push(do_put(name, reg, creds, clock, "policy", p)?),
+                .Some(doc) => {
+                    aws.verify_policy(doc)?
+                    let pj = aws.build_policy(doc, creds, clock)?
+                    out.push(do_put(name, reg, creds, clock, "policy", pj)?)
+                }
                 .None => (),
             }
             match encryption {

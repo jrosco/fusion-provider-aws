@@ -111,8 +111,10 @@ pub fn do_apply(r: model.Resource) -> str needs { http.Client, std.sys.Clock, st
             // 2. inline permission policy (idempotent — PutRolePolicy overwrites)
             match policy {
                 .Some(doc) => {
+                    aws.verify_policy(doc)?
+                    let pj = aws.build_policy(doc, creds, clock)?
                     let pn = inline_policy_name(name)
-                    let resp = iam_post(put_role_policy_body(name, pn, doc), creds, clock)?
+                    let resp = iam_post(put_role_policy_body(name, pn, pj), creds, clock)?
                     if resp.status == 200 {
                         out.push("set inline policy '$pn' on '$name'\n")
                     } else {

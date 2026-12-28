@@ -258,27 +258,37 @@ pub struct AwsRequest {
     body: str,
 }
 
-/// Build a signed IAM request — POST to the global `iam.amazonaws.com`, always us-east-1.
-pub fn iam_request(move body: str, creds: AwsCreds, clock: Sigv4Clock) -> AwsRequest {
-    let host = "iam.amazonaws.com"
+/// Build a signed request for the AWS Query API family (IAM, STS, EC2, …). Form-encoded
+/// POST body, `content-type` signed, to the given global host / service / region.
+pub fn form_request(host: str, svc: str, reg: str, move body: str, creds: AwsCreds, clock: Sigv4Clock) -> AwsRequest {
     let payload_hash = sha256_hex(body)
     let headers: Vec<Hdr> = [
-        Hdr { name: "host", value: host },
+        Hdr { name: "host", value: host.clone() },
         Hdr { name: "x-amz-content-sha256", value: payload_hash.clone() },
         Hdr { name: "x-amz-date", value: clock.amz_date.clone() },
         Hdr { name: "content-type", value: "application/x-www-form-urlencoded" },
     ]
     let creq = canonical_request("POST", "/", "", mut headers, body)
-    let sig = signature(creds.secret_key, clock.date, "us-east-1", "iam", clock.amz_date, creq)
-    let auth = authorization_header(creds.access_key, clock.date, "us-east-1", "iam", "content-type;host;x-amz-content-sha256;x-amz-date", sig)
+    let sig = signature(creds.secret_key, clock.date, reg, svc, clock.amz_date, creq)
+    let auth = authorization_header(creds.access_key, clock.date, reg, svc, "content-type;host;x-amz-content-sha256;x-amz-date", sig)
     AwsRequest {
-        url: "https://iam.amazonaws.com/",
+        url: "https://${host}/",
         authorization: auth,
         content_type: .Some("application/x-www-form-urlencoded"),
         x_amz_date: clock.amz_date.clone(),
         x_amz_content_sha256: payload_hash,
         body,
     }
+}
+
+/// Build a signed IAM request — POST to the global `iam.amazonaws.com`, always us-east-1.
+pub fn iam_request(move body: str, creds: AwsCreds, clock: Sigv4Clock) -> AwsRequest {
+    form_request("iam.amazonaws.com", "iam", "us-east-1", move body, creds, clock)
+}
+
+/// Build a signed STS request — POST to the global `sts.amazonaws.com`, always us-east-1.
+pub fn sts_request(move body: str, creds: AwsCreds, clock: Sigv4Clock) -> AwsRequest {
+    form_request("sts.amazonaws.com", "sts", "us-east-1", move body, creds, clock)
 }
 
 /// Apply a form-body request's headers (signs `content-type` when present).
@@ -297,7 +307,144 @@ pub fn with_aws_headers(move request: http.ClientRequest, req: AwsRequest) -> ht
     }
 }
 
+// --- IAM policy build + verify + reference resolution -------------------------
+
+/// The current account ID (12 digits) — resolved once via STS only when a policy
+/// references it (a `{account}` or `role/<name>` placeholder).
+pub fn sts_get_account_id(creds: AwsCreds, clock: Sigv4Clock) -> str needs { http.Client } fails { AwsError } {
+    let body = "Action=GetCallerIdentity&Version=2011-06-15"
+    let req = sts_request(move body, creds, clock)
+    let resp = s3_execute(with_aws_headers(http.ClientRequest.post(req.url), req)?.with_text_body(req.body))?
+    if resp.status != 200 {
+        let detail = resp.text() catch { _ => "" }
+        fail AwsError { why: "STS GetCallerIdentity: HTTP ${resp.status}\n$detail" }
+    }
+    let xml = resp.text() catch { _ => fail AwsError { why: "STS GetCallerIdentity: empty response" } }
+    let start = std.text.find(xml, "<Account>") catch { _ => fail AwsError { why: "STS GetCallerIdentity: no <Account> in response" } }
+    let from = start + 9
+    let end = std.text.find(xml, "</Account>") catch { _ => fail AwsError { why: "STS GetCallerIdentity: no </Account> in response" } }
+    xml[from..end].clone()
+}
+
+/// Resolve `{account}` (anywhere) and a leading `role/<name>` to the full account ARN.
+fn resolve_ref(s: str, acct: str) -> str {
+    let a = std.text.replace(s, "{account}", acct)
+    std.text.replace(a, "role:", "arn:aws:iam::${acct}:role/")
+}
+
+/// Is the account ID needed to serialise this policy (any `{account}` or `role/` ref)?
+fn needs_account(doc: model.PolicyDocument) -> bool {
+    for s in doc.statements {
+        for r in s.resources {
+            if r.contains("{account}") || r.contains("role:") { return true }
+        }
+        for a in s.actions {
+            if a.contains("{account}") || a.contains("role:") { return true }
+        }
+        match s.aws_principal {
+            .Some(v) => { for p in v { if p.contains("{account}") || p.contains("role:") { return true } } },
+            .None => (),
+        }
+        match s.service_principal {
+            .Some(p) => if p.contains("{account}") || p.contains("role:") { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
+fn json_string_array(values: Vec<str>, acct: str) -> str {
+    let out = "["
+    let i: u64 = 0
+    for v in values {
+        if i > 0 { out.push(",") }
+        out.push("\"")
+        out.push(resolve_ref(v, acct))
+        out.push("\"")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn build_principal(s: model.PolicyStatement, acct: str) -> str {
+    let has_aws = match s.aws_principal { .Some(v) => v.len() > 0, .None => false }
+    let has_svc = match s.service_principal { .Some(p) => !p.is_empty(), .None => false }
+    if !has_aws && !has_svc { return "" }
+    let out = ",\"Principal\":{"
+    if has_aws {
+        out.push("\"AWS\":")
+        match s.aws_principal {
+            .Some(v) => out.push(json_string_array(v, acct)),
+            .None => (),
+        }
+    }
+    if has_svc {
+        if has_aws { out.push(",") }
+        out.push("\"Service\":\"")
+        match s.service_principal {
+            .Some(p) => out.push(resolve_ref(p, acct)),
+            .None => (),
+        }
+        out.push("\"")
+    }
+    out.push("}")
+    out
+}
+
+fn build_statement(s: model.PolicyStatement, acct: str) -> str {
+    let out = "{\"Effect\":\"${s.effect}\",\"Action\":"
+    out.push(json_string_array(s.actions, acct))
+    out.push(",\"Resource\":")
+    out.push(json_string_array(s.resources, acct))
+    out.push(build_principal(s, acct))
+    out.push("}")
+    out
+}
+
+/// Serialise a typed policy to the JSON document AWS expects (resolving references).
+pub fn build_policy(doc: model.PolicyDocument, creds: AwsCreds, clock: Sigv4Clock) -> str needs { http.Client } fails { AwsError } {
+    let acct = if needs_account(doc) { sts_get_account_id(creds, clock)? } else { "" }
+    let out = "{\"Version\":\"${doc.version}\",\"Statement\":["
+    let i: u64 = 0
+    for s in doc.statements {
+        if i > 0 { out.push(",") }
+        out.push(build_statement(s, acct))
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
+/// Structural validation — runs locally, before any AWS call. `Principal` is optional:
+/// identity policies (roles) omit it; resource policies (buckets) set it.
+pub fn verify_policy(doc: model.PolicyDocument) fails { AwsError } {
+    if doc.statements.len() == 0 {
+        fail AwsError { why: "policy: at least one statement is required" }
+    }
+    if doc.version.is_empty() {
+        fail AwsError { why: "policy: version must not be empty" }
+    }
+    for s in doc.statements {
+        if s.effect != "Allow" && s.effect != "Deny" {
+            fail AwsError { why: "policy: effect must be 'Allow' or 'Deny' (got '${s.effect}')" }
+        }
+        if s.actions.len() == 0 {
+            fail AwsError { why: "policy: statement must list at least one action" }
+        }
+        if s.resources.len() == 0 {
+            fail AwsError { why: "policy: statement must list at least one resource" }
+        }
+    }
+}
+
 // --- basic input checks ------------------------------------------------------
+
+test "resolve_ref expands role/ and {account}" {
+    assert resolve_ref("role:myapp", "123456789012") == "arn:aws:iam::123456789012:role/myapp"
+    assert resolve_ref("arn:aws:s3:::{account}/*", "123456789012") == "arn:aws:s3:::123456789012/*"
+    assert resolve_ref("arn:aws:s3:::bucket/*", "123456789012") == "arn:aws:s3:::bucket/*"
+}
 
 /// Require `value` to be one of `allowed`; otherwise a clear error naming the field.
 pub fn require_enum(value: str, label: str, allowed: Vec<str>) fails { AwsError } {
