@@ -1,0 +1,137 @@
+namespace s3
+
+priv fn get_fixture(query: str, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Get, .Target { target: "/?$query" }, status, body)
+}
+
+test "S3 import reads all modelled subresources and S3 returns observed values" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
+        let home = std.sys.Env.var("HOME") ?? "."
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=offline\naws_secret_access_key=offline\n")?
+        http.ClientStubCtrl.on_head("/", 200)
+        get_fixture("versioning", 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
+        get_fixture("tagging", 200, "<Tagging><TagSet><Tag><Key>team</Key><Value>A &amp; B</Value></Tag></TagSet></Tagging>")
+        get_fixture("encryption", 200, "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>")
+        get_fixture("lifecycle", 200, "<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter/><Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>")
+        get_fixture("publicAccessBlock", 200, "<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>")
+        get_fixture("policy", 404, "<Error><Code>NoSuchBucketPolicy</Code></Error>")
+        let reply = execute(.Import { id: "demo@ap-southeast-2" })?
+        assert reply.exists
+        assert reply.id == "bucket:demo"
+        assert reply.outputs[0].value == "arn:aws:s3:::demo"
+        let actual: model.Resource = std.json.decode(reply.config)?
+        assert reply.config.contains("A & B")
+        assert reply.config.contains("AES256")
+        assert reply.config.contains("expiration_days\":30")
+        assert actual is .Bucket { public_access_block: .Some, .. }
+        let changed = model.Resource.Bucket { name: "demo", reg: "ap-southeast-2", versioning: .Some("Suspended") }
+        assert bucket_action(actual, .Some(actual.clone()))? == "noop"
+        assert bucket_action(changed, .Some(actual))? == "update"
+    }
+}
+
+test "S3 access errors are not mistaken for absent configurations" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
+        let home = std.sys.Env.var("HOME") ?? "."
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=offline\naws_secret_access_key=offline\n")?
+        http.ClientStubCtrl.on_head("/", 200)
+        get_fixture("versioning", 403, "denied")
+        let failed = try {
+            execute(.Import { id: "demo@us-east-1" })?
+            false
+        } catch { aws.AwsError => true }
+        assert failed
+    }
+}
+
+test "S3 v2 creation emits public attributes and handles absence" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
+        let home = std.sys.Env.var("HOME") ?? "."
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=offline\naws_secret_access_key=offline\n")?
+        http.ClientStubCtrl.on_head("/", 404)
+        http.ClientStubCtrl.on_put("/", 200, "")
+        let desired = model.Resource.Bucket { name: "demo", reg: "us-east-1" }
+        assert !execute(.Read { resource: desired.clone() })?.exists
+        let reply = execute(.Apply { desired, observed: .None })?
+        assert reply.outputs[0].value == "arn:aws:s3:::demo"
+    }
+}
+
+test "lifecycle filters are not silently widened to the whole bucket" {
+    let rejected = try {
+        read_rules("<LifecycleConfiguration><Rule><ID>a</ID><Status>Enabled</Status><Filter><Prefix>only/</Prefix></Filter></Rule></LifecycleConfiguration>")?
+        false
+    } catch { aws.AwsError => true }
+    assert rejected
+}
+
+test "an observed tag can be written back without changing XML structure" {
+    let tags: Vec<model.Tag> = [model.Tag { key: "team", value: "A & B" }]
+    let text = tagging_xml(tags)
+    assert text.contains("A &amp; B")
+    assert read_tags(text)? == tags
+}
+
+test "a bucket created by another process after planning is not adopted" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
+        let home = std.sys.Env.var("HOME") ?? "."
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=offline\naws_secret_access_key=offline\n")?
+        http.ClientStubCtrl.on_head("/", 200)
+        let desired = model.Resource.Bucket { name: "demo", reg: "us-east-1", versioning: .Some("Enabled") }
+        let failed = try {
+            execute(.Apply { desired, observed: .None })?
+            false
+        } catch { aws.AwsError => true }
+        assert failed
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "S3 replacement checks destination and ignores tag ordering" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
+        let home = std.sys.Env.var("HOME") ?? "."
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=offline\naws_secret_access_key=offline\n")?
+        http.ClientStubCtrl.on_head("/", 404)
+        let a = model.Tag { key: "a", value: "1" }
+        let b = model.Tag { key: "b", value: "2" }
+        let original = model.Resource.Bucket { name: "demo", reg: "us-east-1", tags: .Some([a.clone(), b.clone()]) }
+        let reordered = model.Resource.Bucket { name: "demo", reg: "us-east-1", tags: .Some([b, a]) }
+        let renamed = model.Resource.Bucket { name: "different", reg: "us-east-1" }
+        assert bucket_action(reordered, .Some(original.clone()))? == "noop"
+        assert bucket_action(renamed, .Some(original))? == "replace"
+    }
+}
+
+test "a v2 versioning update preserves an unspecified existing KMS key" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
+        let home = std.sys.Env.var("HOME") ?? "."
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=offline\naws_secret_access_key=offline\n")?
+        http.ClientStubCtrl.on_head("/", 200)
+        http.ClientStubCtrl.on(.Put, .Target { target: "/?versioning" }, 200, "")
+        let desired = model.Resource.Bucket {
+            name: "demo", reg: "us-east-1", versioning: .Some("Enabled"), encryption: .Some("aws:kms"),
+        }
+        let previous = model.Resource.Bucket {
+            name: "demo", reg: "us-east-1", encryption: .Some("aws:kms"), kms_key_id: .Some("existing-key"),
+        }
+        let _ = execute(.Apply { desired, observed: .Some(previous) })?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "S3 destroy accepts a missing bucket" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
+        let home = std.sys.Env.var("HOME") ?? "."
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=offline\naws_secret_access_key=offline\n")?
+        http.ClientStubCtrl.on_delete("/", 404, "")
+        let resource = model.Resource.Bucket { name: "demo", reg: "us-east-1" }
+        assert execute(.Destroy { resource })?.ok
+    }
+}

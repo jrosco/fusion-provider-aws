@@ -20,6 +20,8 @@ pub fn main() -> u8 {
 
 fn serve() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let args = std.os.args()
+    if args.len() > 0 && args[0] == "metadata" { return emit_json(aws.negotiate(args)) }
+    if args.len() > 0 && args[0] == "v2" { return serve_v2(args) }
     if args.len() < 2 {
         std.sys.Stdio.eprintln("s3-provider: usage: <exists|apply|destroy> <config-json> [<previous-config-json>]")
         return 2
@@ -47,4 +49,23 @@ fn serve() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
         std.json.Bad { .. } => emit(aws.Resp { ok: false, why: "bad resource JSON" }),
         aws.AwsError { why } => emit(aws.Resp { ok: false, why }),
     }
+}
+
+priv fn emit_json(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError => return 2 }
+    0
+}
+
+priv fn serve_v2(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    let request = aws.parse_request(args, "aws/s3") catch {
+        aws.AwsError => return emit_json(aws.rejection("InvalidRequest", "invalid s3 request", false)),
+    }
+    let reply = execute(request) catch {
+        aws.AwsError { why } => {
+            // A failed write may have partially succeeded. Let Fusion retain its recovery lock.
+            if request is .Apply | .Destroy { return 3 }
+            return emit_json(aws.read_failure(why))
+        },
+    }
+    emit_json(std.json.encode(reply))
 }

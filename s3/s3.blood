@@ -32,14 +32,14 @@ fn lifecycle_xml(rules: Vec<model.LifecycleRule>) -> str {
             .None => (),
         }
         out.push("<Filter></Filter>")
-        out.push("<ID>${r.id}</ID>")
+        out.push("<ID>${aws.escape_xml(r.id)}</ID>")
         out.push(if r.enabled { "<Status>Enabled</Status>" } else { "<Status>Disabled</Status>" })
         match r.transition_days {
             .Some(d) => {
                 out.push("<Transition>")
                 out.push("<Days>${d}</Days>")
                 match r.transition_storage {
-                    .Some(sc) => out.push("<StorageClass>${sc}</StorageClass>"),
+                    .Some(sc) => out.push("<StorageClass>${aws.escape_xml(sc)}</StorageClass>"),
                     .None => out.push("<StorageClass>GLACIER</StorageClass>"),
                 }
                 out.push("</Transition>")
@@ -54,7 +54,7 @@ fn lifecycle_xml(rules: Vec<model.LifecycleRule>) -> str {
 
 fn encryption_xml(algo: str, kms: Option<str>) -> str {
     let rule = match kms {
-        .Some(key) => "<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>${algo}</SSEAlgorithm><KMSMasterKeyID>${key}</KMSMasterKeyID></ApplyServerSideEncryptionByDefault></Rule>",
+        .Some(key) => "<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>${algo}</SSEAlgorithm><KMSMasterKeyID>${aws.escape_xml(key)}</KMSMasterKeyID></ApplyServerSideEncryptionByDefault></Rule>",
         .None => "<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>${algo}</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule>",
     }
     "<ServerSideEncryptionConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">${rule}</ServerSideEncryptionConfiguration>"
@@ -63,7 +63,7 @@ fn encryption_xml(algo: str, kms: Option<str>) -> str {
 fn tagging_xml(tags: Vec<model.Tag>) -> str {
     let out = "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet>"
     for t in tags {
-        out.push("<Tag><Key>${t.key}</Key><Value>${t.value}</Value></Tag>")
+        out.push("<Tag><Key>${aws.escape_xml(t.key)}</Key><Value>${aws.escape_xml(t.value)}</Value></Tag>")
     }
     out.push("</TagSet></Tagging>")
     out
@@ -89,7 +89,7 @@ fn do_put(bucket: str, reg: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock, sub
         if resp.status == 200 || resp.status == 204 {
             return "set $sub for '$bucket'\n"
         }
-        let detail = resp.text() catch { _ => "" }
+        let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
         // IAM is eventually consistent: a policy referencing a just-created role can
         // fail with "Invalid principal in policy" until the role propagates. Retry.
         if detail.contains("Invalid principal in policy") && attempt < 5 {
@@ -110,7 +110,7 @@ fn bucket_exists(bucket: str, reg: str, creds: aws.AwsCreds, clock: aws.Sigv4Clo
     } else if resp.status == 404 {
         false
     } else {
-        let detail = resp.text() catch { _ => "" }
+        let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
         fail aws.AwsError { why: "check '$bucket': HTTP ${resp.status}\n$detail" }
     }
 }
@@ -139,7 +139,14 @@ struct PrevBucket {
     public_access_block: Option<model.PublicAccessBlock>,
 }
 
+@derive(Copy)
+priv enum Mode { Legacy, Planned }
+
 pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    apply_bucket(r, prev, .Legacy)?
+}
+
+priv fn apply_bucket(r: model.Resource, prev: Option<model.Resource>, mode: Mode) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
     match r {
         .Bucket { name, reg, versioning, lifecycle, policy, encryption, kms_key_id, tags, public_access_block } => {
             validate_bucket(reg, versioning, encryption)?
@@ -153,14 +160,18 @@ pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { 
             }
 
             // 1. create the bucket if it doesn't exist yet
-            if !bucket_exists(name, reg, creds, clock)? {
+            let exists = bucket_exists(name, reg, creds, clock)?
+            if mode is .Planned && exists != (prev is .Some) {
+                fail aws.AwsError { why: "resource existence changed after planning" }
+            }
+            if !exists {
                 let body = create_bucket_body(reg)
                 let req = aws.s3_request("PUT", name, reg, creds, clock, "", body)
                 let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.put(req.url), req)?.with_text_body(req.body))?
-                if resp.status == 200 || resp.status == 409 {
+                if resp.status == 200 || (mode is .Legacy && resp.status == 409) {
                     out.push("created bucket '$name' ($reg)\n")
                 } else {
-                    let detail = resp.text() catch { _ => "" }
+                    let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
                     fail aws.AwsError { why: "create '$name': HTTP ${resp.status}\n$detail" }
                 }
             }
@@ -182,7 +193,8 @@ pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { 
                     .None => (),
                 }
             }
-            if encryption != pb.encryption || kms_key_id != pb.kms_key_id {
+            let manage_key = mode is .Legacy || kms_key_id is .Some
+            if encryption != pb.encryption || (manage_key && kms_key_id != pb.kms_key_id) {
                 match encryption { .Some(e) => out.push(do_put(name, reg, creds, clock, "encryption", encryption_xml(e, kms_key_id))?), .None => () }
             }
             if tags != pb.tags {
@@ -210,7 +222,7 @@ pub fn do_destroy(r: model.Resource) -> str needs { http.Client, std.sys.Clock, 
             } else if resp.status == 404 {
                 "bucket '$name' already gone\n"
             } else {
-                let detail = resp.text() catch { _ => "" }
+                let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
                 fail aws.AwsError { why: "delete '$name': HTTP ${resp.status}\n$detail" }
             }
         }
@@ -291,7 +303,7 @@ test "do_apply creates a bucket offline (stubbed HTTP + MemFs)" {
 
         // fake AWS credentials in the in-memory filesystem (read_creds uses
         // $HOME from the real env, so write to that path in the fake fs)
-        let home = "/home/joel_"
+        let home = std.sys.Env.var("HOME") ?? "."
         std.sys.Fs.make_dir_all("$home/.aws")?
         std.sys.write_text("$home/.aws/credentials",
             "[default]\naws_access_key_id=AKIAIOSFODNN7EXAMPLE\naws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n")?

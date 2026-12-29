@@ -1,0 +1,24 @@
+namespace aws
+
+test "IAM query policies decode percent escapes and singleton fields" {
+    let text = "{\"Version\":\"2012-10-17\",\"Statement\":{\"Effect\":\"Allow\",\"Action\":\"sts:AssumeRole\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"}}}"
+    let policy = parse_policy(url_encode(text))?
+    assert policy.statements.len() == 1
+    assert policy.statements[0].service_principal == .Some("ec2.amazonaws.com")
+    assert policy.statements[0].resources.len() == 0
+}
+
+test "policies with unmodelled conditions cannot become unconditional" {
+    let rejected = try {
+        parse_policy("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"x\",\"Condition\":{}}]}")?
+        false
+    } catch { AwsError => true }
+    assert rejected
+}
+
+test "policy serialization preserves quotes and backslashes" {
+    let text = json_string_array(["test\"quoted", "slash\\value"], "")
+    let values: Vec<str> = std.json.decode(text)?
+    assert values[0] == "test\"quoted"
+    assert values[1] == "slash\\value"
+}

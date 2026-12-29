@@ -1,0 +1,17 @@
+namespace aws
+
+test "AWS XML handles namespaces, escaped text and repeated children" {
+    let data = parse_xml("<?xml version=\"1.0\"?><List xmlns=\"urn:example\"><Tag>A &amp; B</Tag><Tag/></List>", "List")?
+    let tags = children(data, 0, "Tag")
+    assert tags.len() == 2
+    assert data.nodes[tags[0]].text == "A & B"
+    assert data.nodes[tags[1]].text == ""
+}
+
+test "mismatched closing tags are rejected" {
+    let failed = try {
+        parse_xml("<List><Tag></List>", "List")?
+        false
+    } catch { AwsError => true }
+    assert failed
+}

@@ -1,0 +1,85 @@
+namespace aws
+
+// Flat indexes avoid recursive allocations. Node 0 is the validated document root.
+pub struct Element {
+    pub parent: Option<u64>,
+    pub name: str,
+    pub text: str,
+}
+
+pub struct Document {
+    pub nodes: Vec<Element>,
+}
+
+pub fn parse_xml(body: str, root: str) -> Document fails { AwsError } {
+    let invalid = AwsError { why: "malformed $root response" }
+    let scanner = xml.Scanner.new()
+    scanner.try_push(body) catch { xml.Error.Malformed | xml.Error.Truncated | xml.Error.TooLarge | xml.Error.TooManyAttributes | xml.Error.WrongState => fail invalid }
+    scanner.finish()
+    let nodes: Vec<Element> = []
+    let current: Option<u64> = .None
+    loop {
+        let step = scanner.next() catch { xml.Error.Malformed | xml.Error.Truncated | xml.Error.TooLarge | xml.Error.TooManyAttributes | xml.Error.WrongState => fail invalid }
+        match step {
+            .Eof => break,
+            .NeedMore => fail invalid,
+            .Token { token } => match token.kind {
+                .StartTag | .EmptyTag => {
+                    let name = xml.decode(token.local(scanner.buffer()))
+                    if current is .None && (nodes.len() != 0 || name != root) { fail invalid }
+                    let index = nodes.len()
+                    nodes.push(Element { parent: current, name, text: "" })
+                    if token.kind is .StartTag { current = .Some(index) }
+                },
+                .EndTag => {
+                    let .Some(index) = current else { fail invalid }
+                    if !token.named(scanner.buffer(), nodes[index].name) { fail invalid }
+                    current = nodes[index].parent
+                },
+                .Text | .Cdata => {
+                    let bytes = token.content(scanner.buffer())
+                    let text = if token.kind is .Text { xml.decode(bytes) } else {
+                        std.text.from_utf8_slice(bytes) catch { std.Malformed => fail invalid }
+                    }
+                    if current is .Some(index) { nodes[index].text.push(text) }
+                    else if !text.trim().is_empty() { fail invalid }
+                },
+                .Pi | .Comment => (),
+                .Declaration => fail invalid,
+            },
+        }
+    }
+    if current is .Some || nodes.len() == 0 { fail invalid }
+    Document { nodes }
+}
+
+pub fn children(doc: Document, parent: u64, name: str) -> Vec<u64> {
+    let indexes: Vec<u64> = []
+    let index: u64 = 0
+    for node in doc.nodes {
+        if node.parent == .Some(parent) && node.name == name { indexes.push(index) }
+        index += 1
+    }
+    indexes
+}
+
+pub fn child(doc: Document, parent: u64, name: str) -> Option<u64> fails { AwsError } {
+    let matches = children(doc, parent, name)
+    if matches.len() > 1 { fail AwsError { why: "multiple $name elements cannot be represented" } }
+    if matches.len() == 0 { .None } else { .Some(matches[0]) }
+}
+
+pub fn require_child(doc: Document, parent: u64, name: str) -> u64 fails { AwsError } {
+    child(doc, parent, name)? ?? fail AwsError { why: "missing $name element" }
+}
+
+pub fn field(doc: Document, parent: u64, name: str) -> str fails { AwsError } {
+    let index = require_child(doc, parent, name)?
+    doc.nodes[index].text.clone()
+}
+
+pub fn escape_xml(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_text(mut out, value)
+    out.to_str() catch { std.Malformed => return "" }
+}

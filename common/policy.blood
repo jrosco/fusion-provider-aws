@@ -1,0 +1,79 @@
+namespace aws
+
+priv fn policy_error() -> AwsError {
+    AwsError { why: "invalid or unsupported AWS policy; refusing a lossy read" }
+}
+
+priv fn check_fields(value: std.json.Value, allowed: [str]) fails { AwsError } {
+    let .Object { keys, .. } = value else { fail policy_error() }
+    for i in 0..std.buf.len(keys) {
+        let found = false
+        for key in allowed { if std.buf.get(keys, i) == key { found = true } }
+        if !found { fail policy_error() }
+    }
+}
+
+priv fn required(value: std.json.Value, name: str) -> std.json.Value fails { AwsError } {
+    value.get(name) catch { std.NotFound => fail policy_error() }
+}
+
+priv fn strings(value: std.json.Value) -> Vec<str> fails { AwsError } {
+    if value is .Str { value: text } { return [text.clone()] }
+    let .List { items } = value else { fail policy_error() }
+    let result: Vec<str> = []
+    for i in 0..std.buf.len(items) {
+        let .Str { value: text } = std.buf.get(items, i) else { fail policy_error() }
+        result.push(text.clone())
+    }
+    if result.len() == 0 { fail policy_error() }
+    result
+}
+
+priv fn statement(value: std.json.Value) -> model.PolicyStatement fails { AwsError } {
+    check_fields(value, ["Effect", "Action", "Resource", "Principal"])?
+    let effect = required(value, "Effect")?.as_str() ?? fail policy_error()
+    let actions = strings(required(value, "Action")?)?
+    let resources: Vec<str> = if value.get_view("Resource") is .Some { strings(required(value, "Resource")?)? } else { [] }
+    let principals: Option<Vec<str>> = .None
+    let service_name: Option<str> = .None
+    if value.get_view("Principal") is .Some {
+        let principal = required(value, "Principal")?
+        check_fields(principal, ["AWS", "Service"])?
+        if principal.get_view("AWS") is .Some { principals = .Some(strings(required(principal, "AWS")?)?) }
+        if principal.get_view("Service") is .Some {
+            let names = strings(required(principal, "Service")?)?
+            if names.len() != 1 { fail policy_error() }
+            service_name = .Some(names[0].clone())
+        }
+        if principals is .None && service_name is .None { fail policy_error() }
+    }
+    model.PolicyStatement { effect, actions, resources, aws_principal: principals, service_principal: service_name }
+}
+
+pub fn parse_policy(raw: str) -> model.PolicyDocument fails { AwsError } {
+    let source = raw.trim()
+    let text = ""
+    if source.starts_with("{") { text.push(source) }
+    else { std.enc.push_percent_decode(mut text, source) catch { std.Malformed => fail policy_error() } }
+    let value = std.json.Value.parse(text) catch { std.json.Bad => fail policy_error() }
+    check_fields(value, ["Version", "Statement"])?
+    let version = required(value, "Version")?.as_str() ?? fail policy_error()
+    let entries = required(value, "Statement")?
+    let statements: Vec<model.PolicyStatement> = []
+    if entries is .List { items } {
+        for i in 0..std.buf.len(items) { statements.push(statement(std.buf.get(items, i))?) }
+    } else { statements.push(statement(entries)?) }
+    let doc = model.PolicyDocument { version, statements }
+    verify_policy(doc)?
+    doc
+}
+
+// Compare actual ARNs to the same expansion used for writes. Only shorthand
+// references need an STS call; ordinary plan comparisons remain local.
+pub fn resolved_policy(doc: model.PolicyDocument) -> model.PolicyDocument needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { AwsError } {
+    verify_policy(doc)?
+    if !needs_account(doc) { return doc.clone() }
+    let credentials = read_creds()?
+    let clock = civil_to_sigv4(std.sys.Clock.wall().ns)
+    parse_policy(build_policy(doc, credentials, clock)?)?
+}
