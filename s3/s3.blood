@@ -276,3 +276,41 @@ test "pab_xml renders all four flags" {
     assert xml.contains("<RestrictPublicBuckets>true</RestrictPublicBuckets>")
     assert xml.contains("<BlockPublicPolicy>false</BlockPublicPolicy>")
 }
+
+test "do_apply creates a bucket offline (stubbed HTTP + MemFs)" {
+    let config = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(config), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
+        // stub: bucket doesn't exist yet (HEAD returns 404)
+        http.ClientStubCtrl.on_head("/", 404)
+        // stub: CreateBucket succeeds
+        http.ClientStubCtrl.on_put("/", 200, "")
+        // stub: PutBucketVersioning succeeds
+        http.ClientStubCtrl.on_put("/?versioning", 200, "")
+        // stub: PutBucketEncryption succeeds
+        http.ClientStubCtrl.on_put("/?encryption", 200, "")
+
+        // fake AWS credentials in the in-memory filesystem (read_creds uses
+        // $HOME from the real env, so write to that path in the fake fs)
+        let home = "/home/joel_"
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        std.sys.write_text("$home/.aws/credentials",
+            "[default]\naws_access_key_id=AKIAIOSFODNN7EXAMPLE\naws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n")?
+
+        let bucket = model.Resource.Bucket {
+            name: "my-bucket",
+            reg: "ap-southeast-2",
+            versioning: Option.Some("Enabled"),
+            lifecycle: Option.None,
+            policy: Option.None,
+            encryption: Option.Some("AES256"),
+            kms_key_id: Option.None,
+            tags: Option.None,
+            public_access_block: Option.None,
+        }
+        let out = do_apply(bucket, Option.None)?
+        assert out.contains("created bucket 'my-bucket'")
+        assert out.contains("set versioning")
+        assert out.contains("set encryption")
+    }
+}
+
