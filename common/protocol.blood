@@ -1,0 +1,109 @@
+namespace aws
+
+@derive(std.Json)
+priv struct Offer {
+    protocols: Vec<u64>,
+}
+
+@derive(std.Json)
+priv struct Remote {
+    id: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Attribute {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(std.Json, Show)
+pub struct Reply {
+    pub protocol: u64 = 2,
+    pub ok: bool = true,
+    pub capabilities: Vec<str> = [],
+    pub exists: bool = false,
+    pub id: str = "",
+    pub config: str = "",
+    pub outputs: Vec<Attribute> = [],
+    pub action: str = "",
+    pub output: str = "",
+}
+
+@derive(std.Json)
+priv struct Problem {
+    code: str,
+    message: str,
+    retryable: bool,
+}
+
+@derive(std.Json)
+priv struct Rejection {
+    protocol: u64 = 2,
+    ok: bool = false,
+    error: Problem,
+}
+
+pub fn rejection(code: str, message: str, retryable: bool) -> str {
+    std.json.encode(Rejection { error: Problem { code: code.clone(), message: message.clone(), retryable } })
+}
+
+pub fn negotiate(args: [str]) -> str {
+    if args.len() != 2 { return rejection("InvalidRequest", "expected protocol offer", false) }
+    let offer: Offer = std.json.decode(args[1]) catch { std.json.Bad => return rejection("InvalidRequest", "invalid offer", false) }
+    let legacy = false
+    for version in offer.protocols {
+        if version == 2 { return std.json.encode(Reply { capabilities: ["read", "plan", "apply", "destroy", "import"] }) }
+        if version == 1 { legacy = true }
+    }
+    if legacy { return std.json.encode(Reply { protocol: 1, capabilities: ["exists", "apply", "destroy"] }) }
+    rejection("UnsupportedProtocol", "supported protocols: 2, 1", false)
+}
+
+pub enum Request {
+    Read { resource: model.Resource },
+    Import { id: str },
+    Plan { desired: model.Resource, observed: Option<model.Resource> },
+    Apply { desired: model.Resource, observed: Option<model.Resource> },
+    Destroy { resource: model.Resource },
+}
+
+pub fn parse_request(args: [str], provider: str) -> Request fails { AwsError } {
+    let invalid = AwsError { why: "invalid operation or resource" }
+    if args.len() < 3 || args.len() > 4 { fail invalid }
+    let operation = args[1].clone()
+    if operation == "import" && args.len() == 3 {
+        let remote: Remote = std.json.decode(args[2]) catch { std.json.Bad => fail invalid }
+        if remote.id.is_empty() { fail invalid }
+        return .Import { id: remote.id }
+    }
+    let resource: model.Resource = std.json.decode(args[2]) catch { std.json.Bad => fail invalid }
+    if model.provider(resource) != provider { fail invalid }
+    let observed: Option<model.Resource> = if args.len() == 4 {
+        let old: model.Resource = std.json.decode(args[3]) catch { std.json.Bad => fail invalid }
+        if model.provider(old) != provider { fail invalid }
+        .Some(old)
+    } else { .None }
+    if operation == "read" && observed is .None { return .Read { resource } }
+    if operation == "destroy" && observed is .None { return .Destroy { resource } }
+    if operation == "plan" { return .Plan { desired: resource, observed } }
+    if operation == "apply" { return .Apply { desired: resource, observed } }
+    fail invalid
+}
+
+pub fn observed(resource: model.Resource, move outputs: Vec<Attribute>) -> Reply {
+    Reply { exists: true, config: std.json.encode(resource), id: model.id(resource), outputs }
+}
+
+// Never forward raw response bodies or resource configuration as diagnostics.
+pub fn read_failure(reason: str) -> str {
+    if reason.contains("credentials") { return rejection("CredentialsUnavailable", "cannot read the default AWS credential profile", false) }
+    if reason.contains("HTTP 403") || reason.contains("HTTP 401") { return rejection("AccessDenied", "AWS denied the request", false) }
+    if reason.contains("HTTP 503") || reason.contains("HTTP 429") || reason.contains("HTTP 500") || reason.contains("Throttling") {
+        return rejection("Unavailable", "AWS throttled or temporarily unavailable", true)
+    }
+    if reason.contains("already exists") { return rejection("Conflict", "replacement destination already exists", false) }
+    if reason.contains("unsupported") || reason.contains("cannot be represented") {
+        return rejection("UnsupportedConfiguration", "AWS settings cannot be represented safely by this model", false)
+    }
+    rejection("ProviderError", "cannot validate configuration or read AWS resource", false)
+}

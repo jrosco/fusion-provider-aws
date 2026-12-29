@@ -316,7 +316,7 @@ pub fn sts_get_account_id(creds: AwsCreds, clock: Sigv4Clock) -> str needs { htt
     let req = sts_request(move body, creds, clock)
     let resp = s3_execute(with_aws_headers(http.ClientRequest.post(req.url), req)?.with_text_body(req.body))?
     if resp.status != 200 {
-        let detail = resp.text() catch { _ => "" }
+        let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
         fail AwsError { why: "STS GetCallerIdentity: HTTP ${resp.status}\n$detail" }
     }
     let xml = resp.text() catch { _ => fail AwsError { why: "STS GetCallerIdentity: empty response" } }
@@ -358,9 +358,7 @@ fn json_string_array(values: Vec<str>, acct: str) -> str {
     let i: u64 = 0
     for v in values {
         if i > 0 { out.push(",") }
-        out.push("\"")
-        out.push(resolve_ref(v, acct))
-        out.push("\"")
+        out.push(std.json.encode(resolve_ref(v, acct)))
         i += 1
     }
     out.push("]")
@@ -381,12 +379,11 @@ fn build_principal(s: model.PolicyStatement, acct: str) -> str {
     }
     if has_svc {
         if has_aws { out.push(",") }
-        out.push("\"Service\":\"")
+        out.push("\"Service\":")
         match s.service_principal {
-            .Some(p) => out.push(resolve_ref(p, acct)),
+            .Some(p) => out.push(std.json.encode(resolve_ref(p, acct))),
             .None => (),
         }
-        out.push("\"")
     }
     out.push("}")
     out
@@ -407,7 +404,7 @@ fn build_statement(s: model.PolicyStatement, acct: str) -> str {
 /// Serialise a typed policy to the JSON document AWS expects (resolving references).
 pub fn build_policy(doc: model.PolicyDocument, creds: AwsCreds, clock: Sigv4Clock) -> str needs { http.Client } fails { AwsError } {
     let acct = if needs_account(doc) { sts_get_account_id(creds, clock)? } else { "" }
-    let out = "{\"Version\":\"${doc.version}\",\"Statement\":["
+    let out = "{\"Version\":${std.json.encode(doc.version)},\"Statement\":["
     let i: u64 = 0
     for s in doc.statements {
         if i > 0 { out.push(",") }

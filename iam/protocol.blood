@@ -1,0 +1,91 @@
+namespace iam
+
+priv fn role_name(resource: model.Resource) -> str fails { aws.AwsError } {
+    let .IamRole { name, .. } = resource else { fail aws.AwsError { why: "expected a role" } }
+    if name.is_empty() { fail aws.AwsError { why: "empty role name" } }
+    name.clone()
+}
+
+priv fn role_action(desired: model.Resource, observed: Option<model.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    let .IamRole { name, path, assume_role_policy, policy } = desired else { fail aws.AwsError { why: "expected a role" } }
+    let _ = role_name(desired)?
+    let target_path = path ?? "/"
+    if !target_path.starts_with("/") || !target_path.ends_with("/") { fail aws.AwsError { why: "invalid role path" } }
+    let trust = aws.resolved_policy(assume_role_policy)?
+    let inline: Option<model.PolicyDocument> = match policy {
+        .Some(doc) => .Some(aws.resolved_policy(doc)?),
+        .None => .None,
+    }
+    let .Some(old) = observed else { return "create" }
+    let .IamRole { name: old_name, path: old_path, assume_role_policy: old_trust, policy: old_policy } = old else {
+        fail aws.AwsError { why: "expected an observed role" }
+    }
+    if name != old_name {
+        if do_exists(desired)? { fail aws.AwsError { why: "replacement role already exists" } }
+        return "replace"
+    }
+    if target_path != (old_path ?? "/") { return "replace" }
+    if trust != old_trust || (inline is .Some && inline != old_policy) { return "update" }
+    "noop"
+}
+
+priv fn inline_document(body: str) -> model.PolicyDocument fails { aws.AwsError } {
+    let doc = aws.parse_xml(body, "GetRolePolicyResponse")?
+    let result = aws.require_child(doc, 0, "GetRolePolicyResult")?
+    aws.parse_policy(aws.field(doc, result, "PolicyDocument")?)?
+}
+
+priv fn role_reply(name: str, body: str, policy: Option<model.PolicyDocument>) -> aws.Reply fails { aws.AwsError } {
+    let doc = aws.parse_xml(body, "GetRoleResponse")?
+    let result = aws.require_child(doc, 0, "GetRoleResult")?
+    let role = aws.require_child(doc, result, "Role")?
+    if aws.field(doc, role, "RoleName")? != name { fail aws.AwsError { why: "unexpected role identity" } }
+    let trust = aws.parse_policy(aws.field(doc, role, "AssumeRolePolicyDocument")?)?
+    let resource = model.Resource.IamRole {
+        name: name.clone(), path: .Some(aws.field(doc, role, "Path")?),
+        assume_role_policy: trust, policy: policy.clone(),
+    }
+    aws.observed(resource, [
+        aws.Attribute { name: "arn", value: aws.field(doc, role, "Arn")? },
+        aws.Attribute { name: "role_id", value: aws.field(doc, role, "RoleId")? },
+        aws.Attribute { name: "name", value: name.clone() },
+    ])
+}
+
+priv fn query(move body: str, credentials: aws.AwsCreds, clock: aws.Sigv4Clock) -> Option<str> needs { http.Client } fails { aws.AwsError } {
+    let response = iam_post(move body, credentials, clock)?
+    let text = response.text() catch { _ => fail aws.AwsError { why: "invalid IAM response" } }
+    if response.status == 200 { return .Some(text) }
+    if response.status == 404 && text.contains("<Code>NoSuchEntity</Code>") { return .None }
+    if text.contains("<Code>Throttling</Code>") { fail aws.AwsError { why: "IAM Throttling" } }
+    fail aws.AwsError { why: "IAM read: HTTP ${response.status}" }
+}
+
+priv fn read_role(name: str) -> aws.Reply needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    let credentials = aws.read_creds()?
+    let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+    let .Some(body) = query(role_name_body("GetRole", name), credentials, clock)? else { return aws.Reply {} }
+    let request = "Action=GetRolePolicy&RoleName=${aws.url_encode(name)}&PolicyName=${aws.url_encode(inline_policy_name(name))}&Version=2010-05-08"
+    let policy: Option<model.PolicyDocument> = match query(request, credentials, clock)? {
+        .Some(document) => .Some(inline_document(document)?),
+        .None => .None,
+    }
+    role_reply(name, body, policy)?
+}
+
+priv fn execute(request: aws.Request) -> aws.Reply needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    match request {
+        .Read { resource } => read_role(role_name(resource)?)?,
+        .Import { id } => read_role(id)?,
+        .Plan { desired, observed } => aws.Reply { action: role_action(desired, observed)? },
+        .Apply { desired, observed } => {
+            let action = role_action(desired, observed)?
+            if action == "replace" { fail aws.AwsError { why: "replacement requires separate deletion" } }
+            if action != "noop" { let _ = apply_role(desired, observed, .Planned)? }
+            let reply = read_role(role_name(desired)?)?
+            if !reply.exists { fail aws.AwsError { why: "cannot verify applied role" } }
+            reply
+        },
+        .Destroy { resource } => aws.Reply { output: do_destroy(resource)? },
+    }
+}

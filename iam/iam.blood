@@ -73,7 +73,7 @@ fn role_exists(name: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock) -> bool ne
     if resp.status == 200 {
         true
     } else {
-        let detail = resp.text() catch { _ => "" }
+        let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
         if detail.contains("NoSuchEntity") {
             false
         } else {
@@ -95,7 +95,14 @@ pub fn do_exists(r: model.Resource) -> bool needs { http.Client, std.sys.Clock, 
     }
 }
 
+@derive(Copy)
+priv enum Mode { Legacy, Planned }
+
 pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+    apply_role(r, prev, .Legacy)?
+}
+
+priv fn apply_role(r: model.Resource, prev: Option<model.Resource>, mode: Mode) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
     match r {
         .IamRole { name, assume_role_policy, policy, path } => {
             let creds = aws.read_creds()?
@@ -115,13 +122,17 @@ pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { 
             }
 
             // 1. create the role if it doesn't exist yet
-            if !role_exists(name, creds, clock)? {
+            let exists = role_exists(name, creds, clock)?
+            if mode is .Planned && exists != (prev is .Some) {
+                fail aws.AwsError { why: "resource existence changed after planning" }
+            }
+            if !exists {
                 let resp = iam_post(create_role_body(name, trust, path), creds, clock)?
                 if resp.status == 200 {
                     out.push("created role '$name'\n")
                 } else {
-                    let detail = resp.text() catch { _ => "" }
-                    if detail.contains("EntityAlreadyExists") {
+                    let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
+                    if mode is .Legacy && detail.contains("EntityAlreadyExists") {
                         out.push("role '$name' already exists\n")
                     } else {
                         fail aws.AwsError { why: "CreateRole '$name': HTTP ${resp.status}\n$detail" }
@@ -138,7 +149,7 @@ pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { 
                     if resp.status == 200 {
                         out.push("updated trust policy on '$name'\n")
                     } else {
-                        let detail = resp.text() catch { _ => "" }
+                        let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
                         fail aws.AwsError { why: "UpdateAssumeRolePolicy '$name': HTTP ${resp.status}\n$detail" }
                     }
                 }
@@ -155,7 +166,7 @@ pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { 
                         if resp.status == 200 {
                             out.push("set inline policy '$pn' on '$name'\n")
                         } else {
-                            let detail = resp.text() catch { _ => "" }
+                            let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
                             fail aws.AwsError { why: "PutRolePolicy '$name': HTTP ${resp.status}\n$detail" }
                         }
                     }
@@ -177,13 +188,13 @@ pub fn do_destroy(r: model.Resource) -> str needs { http.Client, std.sys.Clock, 
 
             // inline policy first (idempotent — NoSuchEntity means "already gone")
             let rp = iam_post(delete_role_policy_body(name, inline_policy_name(name)), creds, clock)?
-            let d1 = rp.text() catch { _ => "" }
+            let d1 = rp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
             if rp.status != 200 && !d1.contains("NoSuchEntity") {
                 fail aws.AwsError { why: "DeleteRolePolicy '$name': HTTP ${rp.status}\n$d1" }
             }
 
             let rr = iam_post(role_name_body("DeleteRole", name), creds, clock)?
-            let d2 = rr.text() catch { _ => "" }
+            let d2 = rr.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
             if rr.status == 200 || d2.contains("NoSuchEntity") {
                 "deleted role '$name'\n"
             } else {
