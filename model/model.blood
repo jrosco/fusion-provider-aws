@@ -45,18 +45,22 @@ pub struct PolicyDocument {
     statements: Vec<PolicyStatement>,
 }
 
-/// A secret value that must not appear in plan/show output or be stored in state
-/// as plaintext. Providers resolve the reference at apply time; the engine redacts
-/// any `Secret` field from `plan` and `show` output automatically.
-@derive(std.Json, Eq, Show)
+/// A declaration only. Display is masked; JSON preserves the original payload.
+/// Neither encoding nor decoding resolves references.
+@derive(std.Json, Eq)
 pub enum Secret {
-    /// Fetch the value from AWS Secrets Manager at apply time.
+    /// A Secrets Manager reference, not the resolved value.
     AwsSecretsManager { arn: str },
-    /// Read the value from an environment variable at apply time.
+    /// An environment variable name, not its contents.
     Env { name: str },
-    /// A plaintext value, for bootstrapping only. The engine redacts this from
-    /// output but it IS stored in state — rotate to a managed secret after setup.
+    /// Serialized verbatim. Never use for sensitive data in persisted config.
     Plain { value: str },
+}
+
+impl Show for Secret {
+    fn show(x: Secret, mut s: str) {
+        s.push("***")
+    }
 }
 
 @derive(std.Json, Eq, Show)
