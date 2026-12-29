@@ -10,6 +10,24 @@ s3/        S3 bucket resource  →  s3-provider binary
 iam/       IAM role resource   →  iam-provider binary
 ```
 
+## Secret declarations
+
+`model.Secret` is a model type only. The S3 and IAM resources do not accept
+secret fields or resolve these references yet.
+
+| Variant | What JSON contains |
+| --- | --- |
+| `AwsSecretsManager { arn }` | The ARN, not the referenced value |
+| `Env { name }` | The variable name, not its contents |
+| `Plain { value }` | The literal value in plaintext |
+
+Blood string interpolation of a `Secret` prints `***`. This does **not** mask
+serialized JSON, state history or engine diffs. Never put a real secret in
+`Plain`. Use synthetic values for tests and prefer references for future
+provider integrations.
+
+## Provider binaries
+
 Each resource is a self-contained binary. An app that only uses S3 installs only
 `s3-provider`; it never pulls in the IAM binary. The schema stays a single `Resource` enum
 (in `model/`) because `Bucket.policy` references the IAM `PolicyDocument` — the isolation

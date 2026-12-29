@@ -45,6 +45,24 @@ pub struct PolicyDocument {
     statements: Vec<PolicyStatement>,
 }
 
+/// A declaration only. Display is masked; JSON preserves the original payload.
+/// Neither encoding nor decoding resolves references.
+@derive(std.Json, Eq)
+pub enum Secret {
+    /// A Secrets Manager reference, not the resolved value.
+    AwsSecretsManager { arn: str },
+    /// An environment variable name, not its contents.
+    Env { name: str },
+    /// Serialized verbatim. Never use for sensitive data in persisted config.
+    Plain { value: str },
+}
+
+impl Show for Secret {
+    fn show(x: Secret, mut s: str) {
+        s.push("***")
+    }
+}
+
 @derive(std.Json, Eq, Show)
 pub enum Resource {
     Bucket {
