@@ -117,6 +117,14 @@ pub struct Stamped {
     provider: str,
     config: str,
     depends_on: Vec<str> = [],
+    lifecycle: Lifecycle = Lifecycle {},
+}
+
+/// Engine lifecycle metadata — prevent_destroy and retain_on_delete guards.
+@derive(std.Json, Eq, Show)
+pub struct Lifecycle {
+    prevent_destroy: bool = false,
+    retain_on_delete: bool = false,
 }
 
 pub fn stamp(r: Resource) -> Stamped {
@@ -126,6 +134,16 @@ pub fn stamp(r: Resource) -> Stamped {
 /// Stamp a resource that depends on other resources (by id) being applied first.
 pub fn stamp_depends(r: Resource, move depends_on: Vec<str>) -> Stamped {
     Stamped { id: id(r), provider: provider(r), config: std.json.encode(r), depends_on }
+}
+
+/// Stamp a resource with destroy protection (plan/destroy will fail unless --allow-unprotect is passed).
+pub fn stamp_protected(r: Resource) -> Stamped {
+    Stamped { id: id(r), provider: provider(r), config: std.json.encode(r), lifecycle: Lifecycle { prevent_destroy: true } }
+}
+
+/// Stamp a resource that should be left in the cloud when removed from the config.
+pub fn stamp_retained(r: Resource) -> Stamped {
+    Stamped { id: id(r), provider: provider(r), config: std.json.encode(r), lifecycle: Lifecycle { retain_on_delete: true } }
 }
 
 /// A named stack — the config's unit of declaration. The engine scopes state and history
