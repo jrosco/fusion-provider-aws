@@ -4,15 +4,15 @@ The AWS provider for [fusion](https://github.com/jrosco/fusion) — a Blood **wo
 owns both the AWS resource schema and one binary per resource kind.
 
 ```
-model/     the schema: Resource enum (Bucket, IamRole), PolicyDocument, Stamped + stamp()
-common/    shared AWS plumbing: SigV4, credentials, HTTP, policy build/verify/resolve (namespace `aws`)
+aws/       public AWS payloads, policy types and aws.resource()
+common/    shared AWS plumbing: SigV4, credentials, HTTP, policy build/verify/resolve (namespace `aws_common`)
 s3/        S3 bucket resource  →  s3-provider binary
 iam/       IAM role resource   →  iam-provider binary
 ```
 
 ## Secret declarations
 
-`model.Secret` is a model type only. The S3 and IAM resources do not accept
+`aws.Secret` is a model type only. The S3 and IAM resources do not accept
 secret fields or resolve these references yet.
 
 | Variant | What JSON contains |
@@ -30,27 +30,30 @@ provider integrations.
 
 Each resource is a self-contained binary. An app that only uses S3 installs only
 `s3-provider`; it never pulls in the IAM binary. The schema stays a single `Resource` enum
-(in `model/`) because `Bucket.policy` references the IAM `PolicyDocument` — the isolation
+(in `aws/`) because `Bucket.policy` references the IAM `PolicyDocument` — the isolation
 is at the binary level.
 
 The engine (`fusion`) is schema-agnostic. It routes on the `provider` field, which the schema
 sets to `aws/s3` (bucket) or `aws/iam` (role), and the plugin manifest maps each to its binary:
 
 ```console
-fusion plugin install aws/s3  "$PWD/s3-provider" --negotiate
-fusion plugin install aws/iam "$PWD/iam-provider" --negotiate
+fusion plugin install aws/s3  "$PWD/s3-provider"
+fusion plugin install aws/iam "$PWD/iam-provider"
 ```
 
-Use these commands only after building in a stable checkout. Omit `--negotiate`
-for the legacy v1 `exists`, `apply`, `destroy` interface. No installation is
+Use trusted binaries in a stable checkout. Fusion negotiates protocol v2 on
+installation. The legacy v1 interface is no longer supported. No installation is
 needed to build or run offline tests. See the [Fusion protocol](https://github.com/jrosco/fusion/blob/main/PROTOCOL.md#provider-protocol-v2).
 
 ## Protocol v2
 
 Both binaries accept `metadata` and `v2 read|plan|apply|destroy|import`.
-A v2 engine reads live properties before proposing a change. For an existing
-stack, back up state first; older engines cannot read schema 2. Explicitly
-stamp dependencies (including role references) in your config.
+The binaries use `fusion_protocol` for negotiation, argv parsing, generated
+attributes, replies and errors. `aws_common` checks both desired and observed
+payloads against the selected provider before calling AWS. Fusion owns the
+stack, dependencies and lifecycle rules. Changing config APIs does not require
+recreating resources. Use the same logical names and check your plan. For older
+state see [Fusion migration guidance](https://github.com/jrosco/fusion/blob/main/STATE.md#schema-2-to-3).
 
 | Provider | Import ID | Logical ID | Public outputs |
 | --- | --- | --- | --- |
@@ -98,13 +101,48 @@ transient failures. A failed write can have partially succeeded. The provider
 exits nonzero on uncertain mutations so Fusion retains the recovery lock.
 Inspect AWS and state before releasing that lock; see [recovery](https://github.com/jrosco/fusion/blob/main/STATE.md).
 
-## Model dependency
+## Configuration API (breaking change)
 
-App configs depend on the schema package via a git-tagged subfolder:
+Use `aws` instead of `model`. Pin the AWS revision containing this change with
+`path: "aws"` and include the matching Fusion Core dependency in your app:
 
+```blood
+Dep { name: "fusion", source: .Git { url: "https://github.com/jrosco/fusion.git", rev: "6d8181cbf4a91aa6f9f2313aad4f5921ca1f578b", path: "core" }, caps: [.Stdio] }
+Dep { name: "aws", source: .Git { url: "https://github.com/jrosco/fusion-provider-aws.git", rev: "<AWS_COMMIT>", path: "aws" }, caps: [.Stdio] }
 ```
-Dep { name: "model", source: .Git { url: "…/fusion-provider-aws.git", tag: "v0.8.0", path: "model" }, caps: [.Stdio] }
+
+Replace `<AWS_COMMIT>` with the full reviewed revision. The configuration
+program needs only `.Stdio`. Replace `model.stamp*` with `aws.resource(payload,
+options)`, `model.stack` with `fusion.stack`, and `model.run` with `fusion.run`.
+The executable provider IDs remain `aws/s3` and `aws/iam`.
+
+```blood
+namespace example
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let trust = aws.PolicyDocument { statements: [aws.PolicyStatement {
+        effect: "Allow", actions: ["sts:AssumeRole"], resources: [],
+        service_principal: .Some("ec2.amazonaws.com"),
+    }] }
+    let role = aws.resource(aws.Resource.IamRole {
+        name: "reader", assume_role_policy: trust,
+    }, fusion.Options { lifecycle: fusion.Lifecycle { retain_on_delete: true } })
+    let bucket = aws.resource(aws.Resource.Bucket {
+        name: "demo", reg: "ap-southeast-2",
+        lifecycle: .Some([aws.LifecycleRule { id: "expiry", expiration_days: .Some(30) }]),
+    }, fusion.Options {
+        depends_on: [role.id.clone()],
+        lifecycle: fusion.Lifecycle { prevent_destroy: true },
+    })
+    fusion.run([fusion.stack("dev", [role, bucket])])
+}
 ```
+
+`fusion.Options {}` uses the default behaviour. Set at most one deletion guard.
+S3 expiration is independent of `prevent_destroy`: expiring objects is still
+possible in a protected bucket. To remove protection, leave the bucket declared,
+clear its guard and apply with `--allow-unprotect` before removing it. Retention
+removes a resource from state without deleting the underlying AWS object.
 
 ## Build
 
@@ -125,14 +163,15 @@ FUSION_BIN=/absolute/path/to/fusion python3 tests/protocol.py
 ```
 
 The Python script builds both providers in a temporary directory, isolates HOME,
-and checks negotiation, v1 dispatch, v2 planning and missing-credential failures.
+and checks negotiation, v1 rejection, v2 planning and missing-credential failures.
 Blood tests use in-memory credentials, HTTP stubs and synthetic AWS payloads.
-No live AWS tests are part of this suite.
+The tests also compile [a standalone config](tests/config/main.blood) without
+provider runtime dependencies. No live AWS tests are part of this suite.
 
 ## Adding a resource
 
 1. A new `foo/` package with its own `main.blood` entry.
-2. A `Foo` variant in `model/Resource` + an `id()`/`provider()`/`describe()` arm.
+2. A `Foo` variant in `aws.Resource` + an `id()`/`provider()`/`describe()` arm.
 3. Register the binary with `fusion plugin install aws/foo …`.
 
 Written in [Blood](https://github.com/anomalyco/blood).

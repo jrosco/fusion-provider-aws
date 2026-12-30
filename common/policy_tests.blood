@@ -1,4 +1,4 @@
-namespace aws
+namespace aws_common
 
 test "IAM query policies decode percent escapes and singleton fields" {
     let text = "{\"Version\":\"2012-10-17\",\"Statement\":{\"Effect\":\"Allow\",\"Action\":\"sts:AssumeRole\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"}}}"

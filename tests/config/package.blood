@@ -1,0 +1,10 @@
+Package {
+    name: "example"
+    version: "0.1.0"
+    entry: "example.main"
+    deps: [
+        Dep { name: "fusion", source: .Git { url: "https://github.com/jrosco/fusion.git", rev: "6d8181cbf4a91aa6f9f2313aad4f5921ca1f578b", path: "core" }, caps: [.Stdio] }
+        Dep { name: "aws", source: .Path { path: "../aws" }, caps: [.Stdio] }
+    ]
+    caps: [.Stdio]
+}

@@ -1,0 +1,19 @@
+namespace example
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let trust = aws.PolicyDocument { statements: [aws.PolicyStatement {
+        effect: "Allow", actions: ["sts:AssumeRole"], resources: [],
+        service_principal: .Some("ec2.amazonaws.com"),
+    }] }
+    let role = aws.resource(aws.Resource.IamRole {
+        name: "reader", assume_role_policy: trust,
+    }, fusion.Options { lifecycle: fusion.Lifecycle { retain_on_delete: true } })
+    let bucket = aws.resource(aws.Resource.Bucket {
+        name: "demo", reg: "ap-southeast-2",
+        lifecycle: .Some([aws.LifecycleRule { id: "expiry", expiration_days: .Some(30) }]),
+    }, fusion.Options {
+        depends_on: [role.id.clone()],
+        lifecycle: fusion.Lifecycle { prevent_destroy: true },
+    })
+    fusion.run([fusion.stack("dev", [role, bucket])])
+}

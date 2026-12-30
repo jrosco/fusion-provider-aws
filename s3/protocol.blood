@@ -1,15 +1,15 @@
 namespace s3
 
-priv fn bucket_outputs(name: str, reg: str) -> Vec<aws.Attribute> {
+priv fn bucket_outputs(name: str, reg: str) -> Vec<fusion_protocol.Attribute> {
     let partition = if reg.starts_with("cn-") { "aws-cn" } else if reg.starts_with("us-gov-") { "aws-us-gov" } else { "aws" }
     [
-        aws.Attribute { name: "arn", value: "arn:$partition:s3:::$name" },
-        aws.Attribute { name: "name", value: name.clone() },
-        aws.Attribute { name: "region", value: reg.clone() },
+        fusion_protocol.Attribute { name: "arn", value: "arn:$partition:s3:::$name" },
+        fusion_protocol.Attribute { name: "name", value: name.clone() },
+        fusion_protocol.Attribute { name: "region", value: reg.clone() },
     ]
 }
 
-priv fn equal_tags(wanted: [model.Tag], actual: [model.Tag]) -> bool {
+priv fn equal_tags(wanted: [aws.Tag], actual: [aws.Tag]) -> bool {
     if wanted.len() != actual.len() { return false }
     for tag in wanted {
         let found = false
@@ -19,11 +19,11 @@ priv fn equal_tags(wanted: [model.Tag], actual: [model.Tag]) -> bool {
     true
 }
 
-priv fn equal_rules(wanted: [model.LifecycleRule], actual: [model.LifecycleRule]) -> bool {
+priv fn equal_rules(wanted: [aws.LifecycleRule], actual: [aws.LifecycleRule]) -> bool {
     if wanted.len() != actual.len() { return false }
     for rule in wanted {
         let storage: Option<str> = if rule.transition_days is .Some { .Some(rule.transition_storage.clone() ?? "GLACIER") } else { .None }
-        let normalized = model.LifecycleRule { transition_storage: storage, ..rule.clone() }
+        let normalized = aws.LifecycleRule { transition_storage: storage, ..rule.clone() }
         let found = false
         for other in actual { if normalized == other { found = true } }
         if !found { return false }
@@ -32,8 +32,8 @@ priv fn equal_rules(wanted: [model.LifecycleRule], actual: [model.LifecycleRule]
 }
 
 // None means unmanaged, not a request to remove settings created outside Fusion.
-priv fn bucket_action(desired: model.Resource, observed: Option<model.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
-    let invalid = aws.AwsError { why: "invalid bucket configuration" }
+priv fn bucket_action(desired: aws.Resource, observed: Option<aws.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws_common.AwsError } {
+    let invalid = aws_common.AwsError { why: "invalid bucket configuration" }
     let .Bucket { name, reg, versioning, lifecycle, policy, encryption, kms_key_id, tags, public_access_block } = desired else { fail invalid }
     validate_bucket(reg, versioning, encryption)?
     if name.is_empty() || (kms_key_id is .Some && encryption != .Some("aws:kms")) { fail invalid }
@@ -49,16 +49,16 @@ priv fn bucket_action(desired: model.Resource, observed: Option<model.Resource>)
             for j in 0..i { if rules[i].id == rules[j].id { fail invalid } }
         }
     }
-    let resolved: Option<model.PolicyDocument> = match policy {
-        .Some(doc) => .Some(aws.resolved_policy(doc)?), .None => .None,
+    let resolved: Option<aws.PolicyDocument> = match policy {
+        .Some(doc) => .Some(aws_common.resolved_policy(doc)?), .None => .None,
     }
     let .Some(old) = observed else { return "create" }
     let .Bucket { name: old_name, reg: old_reg, versioning: old_versioning, lifecycle: old_rules, policy: old_policy, encryption: old_encryption, kms_key_id: old_key, tags: old_tags, public_access_block: old_access } = old else { fail invalid }
     if name != old_name {
-        if do_exists(desired)? { fail aws.AwsError { why: "replacement bucket already exists" } }
+        if do_exists(desired)? { fail aws_common.AwsError { why: "replacement bucket already exists" } }
         return "replace"
     }
-    if reg != old_reg { fail aws.AwsError { why: "moving a bucket requires a new name" } }
+    if reg != old_reg { fail aws_common.AwsError { why: "moving a bucket requires a new name" } }
     if versioning is .Some && versioning != old_versioning { return "update" }
     if encryption is .Some && encryption != old_encryption { return "update" }
     if kms_key_id is .Some && kms_key_id != old_key { return "update" }
@@ -75,27 +75,27 @@ priv fn bucket_action(desired: model.Resource, observed: Option<model.Resource>)
     "noop"
 }
 
-priv fn execute(request: aws.Request) -> aws.Reply needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+priv fn execute(request: aws_common.Command) -> fusion_protocol.Response needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws_common.AwsError } {
     match request {
         .Import { id } => {
             let parts = std.text.split(id, "@")
-            if parts.len() > 2 || parts[0].is_empty() { fail aws.AwsError { why: "expected bucket@region" } }
+            if parts.len() > 2 || parts[0].is_empty() { fail aws_common.AwsError { why: "expected bucket@region" } }
             let reg = if parts.len() == 2 { parts[1].clone() } else { std.sys.Env.var("AWS_REGION") ?? "us-east-1" }
-            if reg.is_empty() { fail aws.AwsError { why: "missing region" } }
+            if reg.is_empty() { fail aws_common.AwsError { why: "missing region" } }
             read_bucket(parts[0], reg)?
         },
         .Read { resource } => {
-            let .Bucket { name, reg, .. } = resource else { fail aws.AwsError { why: "expected bucket" } }
+            let .Bucket { name, reg, .. } = resource else { fail aws_common.AwsError { why: "expected bucket" } }
             read_bucket(name, reg)?
         },
-        .Plan { desired, observed } => aws.Reply { action: bucket_action(desired, observed)? },
+        .Plan { desired, observed } => fusion_protocol.Response { protocol: 2, ok: true, action: .Some(bucket_action(desired, observed)?) },
         .Apply { desired, observed } => {
-            let .Bucket { name, reg, .. } = desired else { fail aws.AwsError { why: "expected bucket" } }
+            let .Bucket { name, reg, .. } = desired else { fail aws_common.AwsError { why: "expected bucket" } }
             let action = bucket_action(desired, observed)?
-            if action == "replace" { fail aws.AwsError { why: "replacement requires separate deletion" } }
-            let output = if action == "noop" { "" } else { apply_bucket(desired, observed, .Planned)? }
-            aws.Reply { outputs: bucket_outputs(name, reg), output }
+            if action == "replace" { fail aws_common.AwsError { why: "replacement requires separate deletion" } }
+            let output = if action == "noop" { "" } else { apply_bucket(desired, observed)? }
+            fusion_protocol.Response { protocol: 2, ok: true, outputs: .Some(bucket_outputs(name, reg)), output }
         },
-        .Destroy { resource } => aws.Reply { output: do_destroy(resource)? },
+        .Destroy { resource } => fusion_protocol.Response { protocol: 2, ok: true, output: do_destroy(resource)? },
     }
 }

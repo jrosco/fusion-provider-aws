@@ -1,4 +1,4 @@
-namespace aws
+namespace aws_common
 
 priv fn policy_error() -> AwsError {
     AwsError { why: "invalid or unsupported AWS policy; refusing a lossy read" }
@@ -29,7 +29,7 @@ priv fn strings(value: std.json.Value) -> Vec<str> fails { AwsError } {
     result
 }
 
-priv fn statement(value: std.json.Value) -> model.PolicyStatement fails { AwsError } {
+priv fn statement(value: std.json.Value) -> aws.PolicyStatement fails { AwsError } {
     check_fields(value, ["Effect", "Action", "Resource", "Principal"])?
     let effect = required(value, "Effect")?.as_str() ?? fail policy_error()
     let actions = strings(required(value, "Action")?)?
@@ -47,10 +47,10 @@ priv fn statement(value: std.json.Value) -> model.PolicyStatement fails { AwsErr
         }
         if principals is .None && service_name is .None { fail policy_error() }
     }
-    model.PolicyStatement { effect, actions, resources, aws_principal: principals, service_principal: service_name }
+    aws.PolicyStatement { effect, actions, resources, aws_principal: principals, service_principal: service_name }
 }
 
-pub fn parse_policy(raw: str) -> model.PolicyDocument fails { AwsError } {
+pub fn parse_policy(raw: str) -> aws.PolicyDocument fails { AwsError } {
     let source = raw.trim()
     let text = ""
     if source.starts_with("{") { text.push(source) }
@@ -59,18 +59,18 @@ pub fn parse_policy(raw: str) -> model.PolicyDocument fails { AwsError } {
     check_fields(value, ["Version", "Statement"])?
     let version = required(value, "Version")?.as_str() ?? fail policy_error()
     let entries = required(value, "Statement")?
-    let statements: Vec<model.PolicyStatement> = []
+    let statements: Vec<aws.PolicyStatement> = []
     if entries is .List { items } {
         for i in 0..std.buf.len(items) { statements.push(statement(std.buf.get(items, i))?) }
     } else { statements.push(statement(entries)?) }
-    let doc = model.PolicyDocument { version, statements }
+    let doc = aws.PolicyDocument { version, statements }
     verify_policy(doc)?
     doc
 }
 
 // Compare actual ARNs to the same expansion used for writes. Only shorthand
 // references need an STS call; ordinary plan comparisons remain local.
-pub fn resolved_policy(doc: model.PolicyDocument) -> model.PolicyDocument needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { AwsError } {
+pub fn resolved_policy(doc: aws.PolicyDocument) -> aws.PolicyDocument needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { AwsError } {
     verify_policy(doc)?
     if !needs_account(doc) { return doc.clone() }
     let credentials = read_creds()?

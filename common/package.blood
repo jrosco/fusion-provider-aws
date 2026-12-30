@@ -1,9 +1,10 @@
 Package {
-    name: "aws"
+    name: "aws_common"
     version: "0.1.0"
     deps: [
         Dep { name: "xml", source: .Blood }
-        Dep { name: "model", source: .Path { path: "../model" } }
+        Dep { name: "aws", source: .Path { path: "../aws" }, caps: [.Stdio] }
+        Dep { name: "fusion_protocol", source: .Git { url: "https://github.com/jrosco/fusion.git", rev: "6d8181cbf4a91aa6f9f2313aad4f5921ca1f578b", path: "protocol" }, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

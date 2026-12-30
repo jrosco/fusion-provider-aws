@@ -1,4 +1,4 @@
-namespace aws
+namespace aws_common
 
 test "AWS XML handles namespaces, escaped text and repeated children" {
     let data = parse_xml("<?xml version=\"1.0\"?><List xmlns=\"urn:example\"><Tag>A &amp; B</Tag><Tag/></List>", "List")?
