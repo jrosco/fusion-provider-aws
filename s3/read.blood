@@ -3,39 +3,39 @@ namespace s3
 priv struct BucketReader {
     name: str,
     reg: str,
-    credentials: aws.AwsCreds,
-    clock: aws.Sigv4Clock,
+    credentials: aws_common.AwsCreds,
+    clock: aws_common.Sigv4Clock,
 }
 
-priv fn get_setting(reader: BucketReader, setting: str, missing: str) -> Option<str> needs { http.Client } fails { aws.AwsError } {
-    let request = aws.s3_request("GET", reader.name, reader.reg, reader.credentials, reader.clock, setting, "")
-    let response = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.get(request.url), request)?)?
-    let body = response.text() catch { _ => fail aws.AwsError { why: "invalid S3 response" } }
+priv fn get_setting(reader: BucketReader, setting: str, missing: str) -> Option<str> needs { http.Client } fails { aws_common.AwsError } {
+    let request = aws_common.s3_request("GET", reader.name, reader.reg, reader.credentials, reader.clock, setting, "")
+    let response = aws_common.s3_execute(aws_common.with_s3_headers(http.ClientRequest.get(request.url), request)?)?
+    let body = response.text() catch { _ => fail aws_common.AwsError { why: "invalid S3 response" } }
     if response.status == 200 { return .Some(body) }
     if response.status == 404 && !missing.is_empty() && body.contains("<Code>$missing</Code>") { return .None }
-    fail aws.AwsError { why: "read $setting: HTTP ${response.status}" }
+    fail aws_common.AwsError { why: "read $setting: HTTP ${response.status}" }
 }
 
-priv fn read_tags(body: str) -> Vec<model.Tag> fails { aws.AwsError } {
-    let doc = aws.parse_xml(body, "Tagging")?
-    let set = aws.require_child(doc, 0, "TagSet")?
-    let tags: Vec<model.Tag> = []
-    for index in aws.children(doc, set, "Tag") {
-        tags.push(model.Tag { key: aws.field(doc, index, "Key")?, value: aws.field(doc, index, "Value")? })
+priv fn read_tags(body: str) -> Vec<aws.Tag> fails { aws_common.AwsError } {
+    let doc = aws_common.parse_xml(body, "Tagging")?
+    let set = aws_common.require_child(doc, 0, "TagSet")?
+    let tags: Vec<aws.Tag> = []
+    for index in aws_common.children(doc, set, "Tag") {
+        tags.push(aws.Tag { key: aws_common.field(doc, index, "Key")?, value: aws_common.field(doc, index, "Value")? })
     }
     tags
 }
 
-priv fn read_flag(doc: aws.Document, name: str) -> bool fails { aws.AwsError } {
-    let value = aws.field(doc, 0, name)?
+priv fn read_flag(doc: aws_common.Document, name: str) -> bool fails { aws_common.AwsError } {
+    let value = aws_common.field(doc, 0, name)?
     if value == "true" { return true }
     if value == "false" { return false }
-    fail aws.AwsError { why: "invalid $name flag" }
+    fail aws_common.AwsError { why: "invalid $name flag" }
 }
 
-priv fn read_access(body: str) -> model.PublicAccessBlock fails { aws.AwsError } {
-    let doc = aws.parse_xml(body, "PublicAccessBlockConfiguration")?
-    model.PublicAccessBlock {
+priv fn read_access(body: str) -> aws.PublicAccessBlock fails { aws_common.AwsError } {
+    let doc = aws_common.parse_xml(body, "PublicAccessBlockConfiguration")?
+    aws.PublicAccessBlock {
         block_public_acls: read_flag(doc, "BlockPublicAcls")?,
         ignore_public_acls: read_flag(doc, "IgnorePublicAcls")?,
         block_public_policy: read_flag(doc, "BlockPublicPolicy")?,
@@ -43,92 +43,92 @@ priv fn read_access(body: str) -> model.PublicAccessBlock fails { aws.AwsError }
     }
 }
 
-priv fn restrict_fields(doc: aws.Document, parent: u64, allowed: [str]) fails { aws.AwsError } {
+priv fn restrict_fields(doc: aws_common.Document, parent: u64, allowed: [str]) fails { aws_common.AwsError } {
     for node in doc.nodes {
         if node.parent == .Some(parent) {
             let known = false
             for name in allowed { if node.name == name { known = true } }
-            if !known { fail aws.AwsError { why: "unsupported S3 field ${node.name}" } }
+            if !known { fail aws_common.AwsError { why: "unsupported S3 field ${node.name}" } }
         }
     }
 }
 
-priv fn days(doc: aws.Document, index: u64) -> u64 fails { aws.AwsError } {
-    let value = aws.field(doc, index, "Days")?
-    std.text.parse_u64(value) catch { std.Malformed | std.Overflow => fail aws.AwsError { why: "invalid lifecycle Days" } }
+priv fn days(doc: aws_common.Document, index: u64) -> u64 fails { aws_common.AwsError } {
+    let value = aws_common.field(doc, index, "Days")?
+    std.text.parse_u64(value) catch { std.Malformed | std.Overflow => fail aws_common.AwsError { why: "invalid lifecycle Days" } }
 }
 
-priv fn read_rules(body: str) -> Vec<model.LifecycleRule> fails { aws.AwsError } {
-    let doc = aws.parse_xml(body, "LifecycleConfiguration")?
+priv fn read_rules(body: str) -> Vec<aws.LifecycleRule> fails { aws_common.AwsError } {
+    let doc = aws_common.parse_xml(body, "LifecycleConfiguration")?
     restrict_fields(doc, 0, ["Rule"])?
-    let rules: Vec<model.LifecycleRule> = []
-    for index in aws.children(doc, 0, "Rule") {
+    let rules: Vec<aws.LifecycleRule> = []
+    for index in aws_common.children(doc, 0, "Rule") {
         restrict_fields(doc, index, ["Filter", "Prefix", "ID", "Status", "Expiration", "Transition"])?
-        let filter = aws.child(doc, index, "Filter")? ?? index
+        let filter = aws_common.child(doc, index, "Filter")? ?? index
         if filter != index { restrict_fields(doc, filter, ["Prefix"])? }
-        if aws.child(doc, filter, "Prefix")? is .Some(prefix) && !doc.nodes[prefix].text.is_empty() {
-            fail aws.AwsError { why: "filtered lifecycle rules are not supported" }
+        if aws_common.child(doc, filter, "Prefix")? is .Some(prefix) && !doc.nodes[prefix].text.is_empty() {
+            fail aws_common.AwsError { why: "filtered lifecycle rules are not supported" }
         }
-        let expiration: Option<u64> = if aws.child(doc, index, "Expiration")? is .Some(item) {
+        let expiration: Option<u64> = if aws_common.child(doc, index, "Expiration")? is .Some(item) {
             restrict_fields(doc, item, ["Days"])?
             .Some(days(doc, item)?)
         } else { .None }
         let transition: Option<u64> = .None
         let storage: Option<str> = .None
-        if aws.child(doc, index, "Transition")? is .Some(item) {
+        if aws_common.child(doc, index, "Transition")? is .Some(item) {
             restrict_fields(doc, item, ["Days", "StorageClass"])?
             transition = .Some(days(doc, item)?)
-            storage = .Some(aws.field(doc, item, "StorageClass")?)
+            storage = .Some(aws_common.field(doc, item, "StorageClass")?)
         }
-        let status = aws.field(doc, index, "Status")?
-        aws.require_enum(status, "status", ["Enabled", "Disabled"])?
-        rules.push(model.LifecycleRule {
-            id: aws.field(doc, index, "ID")?, enabled: status == "Enabled",
+        let status = aws_common.field(doc, index, "Status")?
+        aws_common.require_enum(status, "status", ["Enabled", "Disabled"])?
+        rules.push(aws.LifecycleRule {
+            id: aws_common.field(doc, index, "ID")?, enabled: status == "Enabled",
             expiration_days: expiration, transition_days: transition, transition_storage: storage,
         })
     }
-    if rules.len() == 0 { fail aws.AwsError { why: "empty lifecycle configuration" } }
+    if rules.len() == 0 { fail aws_common.AwsError { why: "empty lifecycle configuration" } }
     rules
 }
 
-priv fn read_bucket(name: str, reg: str) -> aws.Reply needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
-    let credentials = aws.read_creds()?
-    let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
-    if !bucket_exists(name, reg, credentials, clock)? { return aws.Reply {} }
+priv fn read_bucket(name: str, reg: str) -> fusion_protocol.Response needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws_common.AwsError } {
+    let credentials = aws_common.read_creds()?
+    let clock = aws_common.civil_to_sigv4(std.sys.Clock.wall().ns)
+    if !bucket_exists(name, reg, credentials, clock)? { return fusion_protocol.Response { protocol: 2, ok: true, exists: .Some(false) } }
     let reader = BucketReader { name: name.clone(), reg: reg.clone(), credentials, clock }
-    let version_body = get_setting(reader, "versioning", "")? ?? fail aws.AwsError { why: "missing versioning response" }
-    let version_doc = aws.parse_xml(version_body, "VersioningConfiguration")?
-    let versioning: Option<str> = if aws.child(version_doc, 0, "Status")? is .Some(index) {
+    let version_body = get_setting(reader, "versioning", "")? ?? fail aws_common.AwsError { why: "missing versioning response" }
+    let version_doc = aws_common.parse_xml(version_body, "VersioningConfiguration")?
+    let versioning: Option<str> = if aws_common.child(version_doc, 0, "Status")? is .Some(index) {
         .Some(version_doc.nodes[index].text.clone())
     } else { .None }
-    let tags: Option<Vec<model.Tag>> = match get_setting(reader, "tagging", "NoSuchTagSet")? {
+    let tags: Option<Vec<aws.Tag>> = match get_setting(reader, "tagging", "NoSuchTagSet")? {
         .Some(body) => .Some(read_tags(body)?), .None => .None,
     }
-    let policy: Option<model.PolicyDocument> = match get_setting(reader, "policy", "NoSuchBucketPolicy")? {
-        .Some(body) => .Some(aws.parse_policy(body)?), .None => .None,
+    let policy: Option<aws.PolicyDocument> = match get_setting(reader, "policy", "NoSuchBucketPolicy")? {
+        .Some(body) => .Some(aws_common.parse_policy(body)?), .None => .None,
     }
-    let lifecycle: Option<Vec<model.LifecycleRule>> = match get_setting(reader, "lifecycle", "NoSuchLifecycleConfiguration")? {
+    let lifecycle: Option<Vec<aws.LifecycleRule>> = match get_setting(reader, "lifecycle", "NoSuchLifecycleConfiguration")? {
         .Some(body) => .Some(read_rules(body)?), .None => .None,
     }
-    let access: Option<model.PublicAccessBlock> = match get_setting(reader, "publicAccessBlock", "NoSuchPublicAccessBlockConfiguration")? {
+    let access: Option<aws.PublicAccessBlock> = match get_setting(reader, "publicAccessBlock", "NoSuchPublicAccessBlockConfiguration")? {
         .Some(body) => .Some(read_access(body)?), .None => .None,
     }
     let encryption: Option<str> = .None
     let key: Option<str> = .None
     if get_setting(reader, "encryption", "ServerSideEncryptionConfigurationNotFoundError")? is .Some(body) {
-        let doc = aws.parse_xml(body, "ServerSideEncryptionConfiguration")?
-        let rule = aws.require_child(doc, 0, "Rule")?
-        let settings = aws.require_child(doc, rule, "ApplyServerSideEncryptionByDefault")?
-        encryption = .Some(aws.field(doc, settings, "SSEAlgorithm")?)
-        if aws.child(doc, settings, "KMSMasterKeyID")? is .Some(index) { key = .Some(doc.nodes[index].text.clone()) }
-        if aws.child(doc, rule, "BucketKeyEnabled")? is .Some(index) && doc.nodes[index].text == "true" {
-            fail aws.AwsError { why: "S3 bucket keys cannot be represented by this model" }
+        let doc = aws_common.parse_xml(body, "ServerSideEncryptionConfiguration")?
+        let rule = aws_common.require_child(doc, 0, "Rule")?
+        let settings = aws_common.require_child(doc, rule, "ApplyServerSideEncryptionByDefault")?
+        encryption = .Some(aws_common.field(doc, settings, "SSEAlgorithm")?)
+        if aws_common.child(doc, settings, "KMSMasterKeyID")? is .Some(index) { key = .Some(doc.nodes[index].text.clone()) }
+        if aws_common.child(doc, rule, "BucketKeyEnabled")? is .Some(index) && doc.nodes[index].text == "true" {
+            fail aws_common.AwsError { why: "S3 bucket keys cannot be represented by this model" }
         }
     }
     validate_bucket(reg, versioning, encryption)?
-    let resource = model.Resource.Bucket {
+    let resource = aws.Resource.Bucket {
         name: name.clone(), reg: reg.clone(), versioning, tags, lifecycle, policy,
         encryption, kms_key_id: key, public_access_block: access,
     }
-    aws.observed(resource, bucket_outputs(name, reg))
+    aws_common.observed(resource, bucket_outputs(name, reg))
 }

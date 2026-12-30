@@ -15,18 +15,18 @@ fn inline_policy_name(name: str) -> str {
 
 fn role_name_body(action: str, name: str) -> str {
     let b = "Action=$action&RoleName="
-    b.push(aws.url_encode(name))
+    b.push(aws_common.url_encode(name))
     b.push("&Version=2010-05-08")
     b
 }
 
 fn create_role_body(name: str, trust: str, path: Option<str>) -> str {
     let b = "Action=CreateRole&RoleName="
-    b.push(aws.url_encode(name))
+    b.push(aws_common.url_encode(name))
     b.push("&AssumeRolePolicyDocument=")
-    b.push(aws.url_encode(trust))
+    b.push(aws_common.url_encode(trust))
     match path {
-        .Some(p) => { b.push("&Path="); b.push(aws.url_encode(p)) }
+        .Some(p) => { b.push("&Path="); b.push(aws_common.url_encode(p)) }
         .None => (),
     }
     b.push("&Version=2010-05-08")
@@ -35,40 +35,40 @@ fn create_role_body(name: str, trust: str, path: Option<str>) -> str {
 
 fn update_assume_role_policy_body(name: str, trust: str) -> str {
     let b = "Action=UpdateAssumeRolePolicy&RoleName="
-    b.push(aws.url_encode(name))
+    b.push(aws_common.url_encode(name))
     b.push("&PolicyDocument=")
-    b.push(aws.url_encode(trust))
+    b.push(aws_common.url_encode(trust))
     b.push("&Version=2010-05-08")
     b
 }
 
 fn put_role_policy_body(name: str, policy_name: str, doc: str) -> str {
     let b = "Action=PutRolePolicy&RoleName="
-    b.push(aws.url_encode(name))
+    b.push(aws_common.url_encode(name))
     b.push("&PolicyName=")
-    b.push(aws.url_encode(policy_name))
+    b.push(aws_common.url_encode(policy_name))
     b.push("&PolicyDocument=")
-    b.push(aws.url_encode(doc))
+    b.push(aws_common.url_encode(doc))
     b.push("&Version=2010-05-08")
     b
 }
 
 fn delete_role_policy_body(name: str, policy_name: str) -> str {
     let b = "Action=DeleteRolePolicy&RoleName="
-    b.push(aws.url_encode(name))
+    b.push(aws_common.url_encode(name))
     b.push("&PolicyName=")
-    b.push(aws.url_encode(policy_name))
+    b.push(aws_common.url_encode(policy_name))
     b.push("&Version=2010-05-08")
     b
 }
 
 // POST a form body to IAM, return the raw response (status + XML text).
-fn iam_post(move body: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock) -> http.ClientResponse needs { http.Client } fails { aws.AwsError } {
-    let req = aws.iam_request(move body, creds, clock)
-    aws.s3_execute(aws.with_aws_headers(http.ClientRequest.post(req.url), req)?.with_text_body(req.body))?
+fn iam_post(move body: str, creds: aws_common.AwsCreds, clock: aws_common.Sigv4Clock) -> http.ClientResponse needs { http.Client } fails { aws_common.AwsError } {
+    let req = aws_common.iam_request(move body, creds, clock)
+    aws_common.s3_execute(aws_common.with_aws_headers(http.ClientRequest.post(req.url), req)?.with_text_body(req.body))?
 }
 
-fn role_exists(name: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock) -> bool needs { http.Client } fails { aws.AwsError } {
+fn role_exists(name: str, creds: aws_common.AwsCreds, clock: aws_common.Sigv4Clock) -> bool needs { http.Client } fails { aws_common.AwsError } {
     let resp = iam_post(role_name_body("GetRole", name), creds, clock)?
     if resp.status == 200 {
         true
@@ -77,54 +77,47 @@ fn role_exists(name: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock) -> bool ne
         if detail.contains("NoSuchEntity") {
             false
         } else {
-            fail aws.AwsError { why: "GetRole '$name': HTTP ${resp.status}\n$detail" }
+            fail aws_common.AwsError { why: "GetRole '$name': HTTP ${resp.status}\n$detail" }
         }
     }
 }
 
 // --- the protocol ops ----------------------------------------------------------
 
-pub fn do_exists(r: model.Resource) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+pub fn do_exists(r: aws.Resource) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws_common.AwsError } {
     match r {
         .IamRole { name, .. } => {
-            let creds = aws.read_creds()?
-            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+            let creds = aws_common.read_creds()?
+            let clock = aws_common.civil_to_sigv4(std.sys.Clock.wall().ns)
             role_exists(name, creds, clock)?
         }
-        _ => fail aws.AwsError { why: "not an IAM resource" },
+        _ => fail aws_common.AwsError { why: "not an IAM resource" },
     }
 }
 
-@derive(Copy)
-priv enum Mode { Legacy, Planned }
-
-pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
-    apply_role(r, prev, .Legacy)?
-}
-
-priv fn apply_role(r: model.Resource, prev: Option<model.Resource>, mode: Mode) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+priv fn apply_role(r: aws.Resource, prev: Option<aws.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws_common.AwsError } {
     match r {
         .IamRole { name, assume_role_policy, policy, path } => {
-            let creds = aws.read_creds()?
-            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+            let creds = aws_common.read_creds()?
+            let clock = aws_common.civil_to_sigv4(std.sys.Clock.wall().ns)
             let out = ""
 
-            aws.verify_policy(assume_role_policy)?
-            let trust = aws.build_policy(assume_role_policy, creds, clock)?
+            aws_common.verify_policy(assume_role_policy)?
+            let trust = aws_common.build_policy(assume_role_policy, creds, clock)?
 
-            let prev_trust: Option<model.PolicyDocument> = match prev {
-                .Some(model.Resource.IamRole { assume_role_policy: pt, .. }) => Option.Some(pt.clone()),
+            let prev_trust: Option<aws.PolicyDocument> = match prev {
+                .Some(aws.Resource.IamRole { assume_role_policy: pt, .. }) => Option.Some(pt.clone()),
                 _ => Option.None,
             }
-            let prev_policy: Option<model.PolicyDocument> = match prev {
-                .Some(model.Resource.IamRole { policy: pp, .. }) => pp.clone(),
+            let prev_policy: Option<aws.PolicyDocument> = match prev {
+                .Some(aws.Resource.IamRole { policy: pp, .. }) => pp.clone(),
                 _ => Option.None,
             }
 
             // 1. create the role if it doesn't exist yet
             let exists = role_exists(name, creds, clock)?
-            if mode is .Planned && exists != (prev is .Some) {
-                fail aws.AwsError { why: "resource existence changed after planning" }
+            if exists != (prev is .Some) {
+                fail aws_common.AwsError { why: "resource existence changed after planning" }
             }
             if !exists {
                 let resp = iam_post(create_role_body(name, trust, path), creds, clock)?
@@ -132,11 +125,7 @@ priv fn apply_role(r: model.Resource, prev: Option<model.Resource>, mode: Mode) 
                     out.push("created role '$name'\n")
                 } else {
                     let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
-                    if mode is .Legacy && detail.contains("EntityAlreadyExists") {
-                        out.push("role '$name' already exists\n")
-                    } else {
-                        fail aws.AwsError { why: "CreateRole '$name': HTTP ${resp.status}\n$detail" }
-                    }
+                    fail aws_common.AwsError { why: "CreateRole '$name': HTTP ${resp.status}\n$detail" }
                 }
             } else {
                 // 2. trust policy changed — update it
@@ -150,7 +139,7 @@ priv fn apply_role(r: model.Resource, prev: Option<model.Resource>, mode: Mode) 
                         out.push("updated trust policy on '$name'\n")
                     } else {
                         let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
-                        fail aws.AwsError { why: "UpdateAssumeRolePolicy '$name': HTTP ${resp.status}\n$detail" }
+                        fail aws_common.AwsError { why: "UpdateAssumeRolePolicy '$name': HTTP ${resp.status}\n$detail" }
                     }
                 }
             }
@@ -159,15 +148,15 @@ priv fn apply_role(r: model.Resource, prev: Option<model.Resource>, mode: Mode) 
             if policy != prev_policy {
                 match policy {
                     .Some(doc) => {
-                        aws.verify_policy(doc)?
-                        let pj = aws.build_policy(doc, creds, clock)?
+                        aws_common.verify_policy(doc)?
+                        let pj = aws_common.build_policy(doc, creds, clock)?
                         let pn = inline_policy_name(name)
                         let resp = iam_post(put_role_policy_body(name, pn, pj), creds, clock)?
                         if resp.status == 200 {
                             out.push("set inline policy '$pn' on '$name'\n")
                         } else {
                             let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
-                            fail aws.AwsError { why: "PutRolePolicy '$name': HTTP ${resp.status}\n$detail" }
+                            fail aws_common.AwsError { why: "PutRolePolicy '$name': HTTP ${resp.status}\n$detail" }
                         }
                     }
                     .None => (),
@@ -176,21 +165,21 @@ priv fn apply_role(r: model.Resource, prev: Option<model.Resource>, mode: Mode) 
 
             if out.is_empty() { "role '$name' up to date\n" } else { out }
         }
-        _ => fail aws.AwsError { why: "not an IAM resource" },
+        _ => fail aws_common.AwsError { why: "not an IAM resource" },
     }
 }
 
-pub fn do_destroy(r: model.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+pub fn do_destroy(r: aws.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws_common.AwsError } {
     match r {
         .IamRole { name, .. } => {
-            let creds = aws.read_creds()?
-            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+            let creds = aws_common.read_creds()?
+            let clock = aws_common.civil_to_sigv4(std.sys.Clock.wall().ns)
 
             // inline policy first (idempotent — NoSuchEntity means "already gone")
             let rp = iam_post(delete_role_policy_body(name, inline_policy_name(name)), creds, clock)?
             let d1 = rp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
             if rp.status != 200 && !d1.contains("NoSuchEntity") {
-                fail aws.AwsError { why: "DeleteRolePolicy '$name': HTTP ${rp.status}\n$d1" }
+                fail aws_common.AwsError { why: "DeleteRolePolicy '$name': HTTP ${rp.status}\n$d1" }
             }
 
             let rr = iam_post(role_name_body("DeleteRole", name), creds, clock)?
@@ -198,10 +187,10 @@ pub fn do_destroy(r: model.Resource) -> str needs { http.Client, std.sys.Clock, 
             if rr.status == 200 || d2.contains("NoSuchEntity") {
                 "deleted role '$name'\n"
             } else {
-                fail aws.AwsError { why: "DeleteRole '$name': HTTP ${rr.status}\n$d2" }
+                fail aws_common.AwsError { why: "DeleteRole '$name': HTTP ${rr.status}\n$d2" }
             }
         }
-        _ => fail aws.AwsError { why: "not an IAM resource" },
+        _ => fail aws_common.AwsError { why: "not an IAM resource" },
     }
 }
 
@@ -216,7 +205,7 @@ test "create_role_body blends action, name, trust and version" {
 }
 
 test "url_encode percent-encodes a JSON policy" {
-    let e = aws.url_encode("{\"a\": \"b\"}")
+    let e = aws_common.url_encode("{\"a\": \"b\"}")
     assert !e.contains("{")
     assert !e.contains("\"")
 }

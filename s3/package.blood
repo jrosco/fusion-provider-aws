@@ -3,8 +3,9 @@ Package {
     version: "0.1.0"
     entry: "s3.main"
     deps: [
-        Dep { name: "model", source: .Path { path: "../model" } }
-        Dep { name: "aws", source: .Path { path: "../common" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "aws", source: .Path { path: "../aws" }, caps: [.Stdio] }
+        Dep { name: "fusion_protocol", source: .Git { url: "https://github.com/jrosco/fusion.git", rev: "6d8181cbf4a91aa6f9f2313aad4f5921ca1f578b", path: "protocol" }, caps: [] }
+        Dep { name: "aws_common", source: .Path { path: "../common" }, caps: [.Stdio, .Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

@@ -22,7 +22,7 @@ fn versioning_xml(status: str) -> str {
     "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>$status</Status></VersioningConfiguration>"
 }
 
-fn lifecycle_xml(rules: Vec<model.LifecycleRule>) -> str {
+fn lifecycle_xml(rules: Vec<aws.LifecycleRule>) -> str {
     let out = "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
     for r in rules {
         out.push("<Rule>")
@@ -32,14 +32,14 @@ fn lifecycle_xml(rules: Vec<model.LifecycleRule>) -> str {
             .None => (),
         }
         out.push("<Filter></Filter>")
-        out.push("<ID>${aws.escape_xml(r.id)}</ID>")
+        out.push("<ID>${aws_common.escape_xml(r.id)}</ID>")
         out.push(if r.enabled { "<Status>Enabled</Status>" } else { "<Status>Disabled</Status>" })
         match r.transition_days {
             .Some(d) => {
                 out.push("<Transition>")
                 out.push("<Days>${d}</Days>")
                 match r.transition_storage {
-                    .Some(sc) => out.push("<StorageClass>${aws.escape_xml(sc)}</StorageClass>"),
+                    .Some(sc) => out.push("<StorageClass>${aws_common.escape_xml(sc)}</StorageClass>"),
                     .None => out.push("<StorageClass>GLACIER</StorageClass>"),
                 }
                 out.push("</Transition>")
@@ -54,22 +54,22 @@ fn lifecycle_xml(rules: Vec<model.LifecycleRule>) -> str {
 
 fn encryption_xml(algo: str, kms: Option<str>) -> str {
     let rule = match kms {
-        .Some(key) => "<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>${algo}</SSEAlgorithm><KMSMasterKeyID>${aws.escape_xml(key)}</KMSMasterKeyID></ApplyServerSideEncryptionByDefault></Rule>",
+        .Some(key) => "<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>${algo}</SSEAlgorithm><KMSMasterKeyID>${aws_common.escape_xml(key)}</KMSMasterKeyID></ApplyServerSideEncryptionByDefault></Rule>",
         .None => "<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>${algo}</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule>",
     }
     "<ServerSideEncryptionConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">${rule}</ServerSideEncryptionConfiguration>"
 }
 
-fn tagging_xml(tags: Vec<model.Tag>) -> str {
+fn tagging_xml(tags: Vec<aws.Tag>) -> str {
     let out = "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet>"
     for t in tags {
-        out.push("<Tag><Key>${aws.escape_xml(t.key)}</Key><Value>${aws.escape_xml(t.value)}</Value></Tag>")
+        out.push("<Tag><Key>${aws_common.escape_xml(t.key)}</Key><Value>${aws_common.escape_xml(t.value)}</Value></Tag>")
     }
     out.push("</TagSet></Tagging>")
     out
 }
 
-fn pab_xml(pab: model.PublicAccessBlock) -> str {
+fn pab_xml(pab: aws.PublicAccessBlock) -> str {
     let out = "<PublicAccessBlockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
     out.push("<BlockPublicAcls>${bool_str(pab.block_public_acls)}</BlockPublicAcls>")
     out.push("<IgnorePublicAcls>${bool_str(pab.ignore_public_acls)}</IgnorePublicAcls>")
@@ -81,11 +81,11 @@ fn pab_xml(pab: model.PublicAccessBlock) -> str {
 
 // --- HTTP helpers ------------------------------------------------------------
 
-fn do_put(bucket: str, reg: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock, sub: str, body: str) -> str needs { http.Client, std.sys.Clock } fails { aws.AwsError } {
+fn do_put(bucket: str, reg: str, creds: aws_common.AwsCreds, clock: aws_common.Sigv4Clock, sub: str, body: str) -> str needs { http.Client, std.sys.Clock } fails { aws_common.AwsError } {
     let attempt: u64 = 0
     while attempt < 6 {
-        let req = aws.s3_request("PUT", bucket, reg, creds, clock, sub, body.clone())
-        let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.put(req.url), req)?.with_text_body(req.body))?
+        let req = aws_common.s3_request("PUT", bucket, reg, creds, clock, sub, body.clone())
+        let resp = aws_common.s3_execute(aws_common.with_s3_headers(http.ClientRequest.put(req.url), req)?.with_text_body(req.body))?
         if resp.status == 200 || resp.status == 204 {
             return "set $sub for '$bucket'\n"
         }
@@ -96,83 +96,76 @@ fn do_put(bucket: str, reg: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock, sub
             std.sys.Clock.sleep(std.time.seconds(5))
             attempt += 1
         } else {
-            fail aws.AwsError { why: "$sub '$bucket': HTTP ${resp.status}\n$detail" }
+            fail aws_common.AwsError { why: "$sub '$bucket': HTTP ${resp.status}\n$detail" }
         }
     }
-    fail aws.AwsError { why: "$sub '$bucket': still failing after retries\n" }
+    fail aws_common.AwsError { why: "$sub '$bucket': still failing after retries\n" }
 }
 
-fn bucket_exists(bucket: str, reg: str, creds: aws.AwsCreds, clock: aws.Sigv4Clock) -> bool needs { http.Client } fails { aws.AwsError } {
-    let req = aws.s3_request("HEAD", bucket, reg, creds, clock, "", "")
-    let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.head(req.url), req)?)?
+fn bucket_exists(bucket: str, reg: str, creds: aws_common.AwsCreds, clock: aws_common.Sigv4Clock) -> bool needs { http.Client } fails { aws_common.AwsError } {
+    let req = aws_common.s3_request("HEAD", bucket, reg, creds, clock, "", "")
+    let resp = aws_common.s3_execute(aws_common.with_s3_headers(http.ClientRequest.head(req.url), req)?)?
     if resp.status == 200 {
         true
     } else if resp.status == 404 {
         false
     } else {
         let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
-        fail aws.AwsError { why: "check '$bucket': HTTP ${resp.status}\n$detail" }
+        fail aws_common.AwsError { why: "check '$bucket': HTTP ${resp.status}\n$detail" }
     }
 }
 
 // --- the protocol ops ----------------------------------------------------------
 
-pub fn do_exists(r: model.Resource) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+pub fn do_exists(r: aws.Resource) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws_common.AwsError } {
     match r {
         .Bucket { name, reg, .. } => {
-            let creds = aws.read_creds()?
-            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+            let creds = aws_common.read_creds()?
+            let clock = aws_common.civil_to_sigv4(std.sys.Clock.wall().ns)
             bucket_exists(name, reg, creds, clock)?
         }
-        _ => fail aws.AwsError { why: "not an S3 resource" },
+        _ => fail aws_common.AwsError { why: "not an S3 resource" },
     }
 }
 
 // Previous sub-resource values, used to apply only what changed (diff-aware apply).
 struct PrevBucket {
     versioning: Option<str>,
-    lifecycle: Option<Vec<model.LifecycleRule>>,
-    policy: Option<model.PolicyDocument>,
+    lifecycle: Option<Vec<aws.LifecycleRule>>,
+    policy: Option<aws.PolicyDocument>,
     encryption: Option<str>,
     kms_key_id: Option<str>,
-    tags: Option<Vec<model.Tag>>,
-    public_access_block: Option<model.PublicAccessBlock>,
+    tags: Option<Vec<aws.Tag>>,
+    public_access_block: Option<aws.PublicAccessBlock>,
 }
 
-@derive(Copy)
-priv enum Mode { Legacy, Planned }
-
-pub fn do_apply(r: model.Resource, prev: Option<model.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
-    apply_bucket(r, prev, .Legacy)?
-}
-
-priv fn apply_bucket(r: model.Resource, prev: Option<model.Resource>, mode: Mode) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+priv fn apply_bucket(r: aws.Resource, prev: Option<aws.Resource>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws_common.AwsError } {
     match r {
         .Bucket { name, reg, versioning, lifecycle, policy, encryption, kms_key_id, tags, public_access_block } => {
             validate_bucket(reg, versioning, encryption)?
-            let creds = aws.read_creds()?
-            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
+            let creds = aws_common.read_creds()?
+            let clock = aws_common.civil_to_sigv4(std.sys.Clock.wall().ns)
             let out = ""
 
             let pb = match prev {
-                .Some(model.Resource.Bucket { versioning, lifecycle, policy, encryption, kms_key_id, tags, public_access_block, .. }) => PrevBucket { versioning: versioning.clone(), lifecycle: lifecycle.clone(), policy: policy.clone(), encryption: encryption.clone(), kms_key_id: kms_key_id.clone(), tags: tags.clone(), public_access_block: public_access_block.clone() },
+                .Some(aws.Resource.Bucket { versioning, lifecycle, policy, encryption, kms_key_id, tags, public_access_block, .. }) => PrevBucket { versioning: versioning.clone(), lifecycle: lifecycle.clone(), policy: policy.clone(), encryption: encryption.clone(), kms_key_id: kms_key_id.clone(), tags: tags.clone(), public_access_block },
                 _ => PrevBucket { versioning: .None, lifecycle: .None, policy: .None, encryption: .None, kms_key_id: .None, tags: .None, public_access_block: .None },
             }
 
             // 1. create the bucket if it doesn't exist yet
             let exists = bucket_exists(name, reg, creds, clock)?
-            if mode is .Planned && exists != (prev is .Some) {
-                fail aws.AwsError { why: "resource existence changed after planning" }
+            if exists != (prev is .Some) {
+                fail aws_common.AwsError { why: "resource existence changed after planning" }
             }
             if !exists {
                 let body = create_bucket_body(reg)
-                let req = aws.s3_request("PUT", name, reg, creds, clock, "", body)
-                let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.put(req.url), req)?.with_text_body(req.body))?
-                if resp.status == 200 || (mode is .Legacy && resp.status == 409) {
+                let req = aws_common.s3_request("PUT", name, reg, creds, clock, "", body)
+                let resp = aws_common.s3_execute(aws_common.with_s3_headers(http.ClientRequest.put(req.url), req)?.with_text_body(req.body))?
+                if resp.status == 200 {
                     out.push("created bucket '$name' ($reg)\n")
                 } else {
                     let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
-                    fail aws.AwsError { why: "create '$name': HTTP ${resp.status}\n$detail" }
+                    fail aws_common.AwsError { why: "create '$name': HTTP ${resp.status}\n$detail" }
                 }
             }
 
@@ -186,14 +179,14 @@ priv fn apply_bucket(r: model.Resource, prev: Option<model.Resource>, mode: Mode
             if policy != pb.policy {
                 match policy {
                     .Some(doc) => {
-                        aws.verify_policy(doc)?
-                        let pj = aws.build_policy(doc, creds, clock)?
+                        aws_common.verify_policy(doc)?
+                        let pj = aws_common.build_policy(doc, creds, clock)?
                         out.push(do_put(name, reg, creds, clock, "policy", pj)?)
                     }
                     .None => (),
                 }
             }
-            let manage_key = mode is .Legacy || kms_key_id is .Some
+            let manage_key = kms_key_id is .Some
             if encryption != pb.encryption || (manage_key && kms_key_id != pb.kms_key_id) {
                 match encryption { .Some(e) => out.push(do_put(name, reg, creds, clock, "encryption", encryption_xml(e, kms_key_id))?), .None => () }
             }
@@ -206,41 +199,41 @@ priv fn apply_bucket(r: model.Resource, prev: Option<model.Resource>, mode: Mode
 
             if out.is_empty() { "bucket '$name' up to date\n" } else { out }
         }
-        _ => fail aws.AwsError { why: "not an S3 resource" },
+        _ => fail aws_common.AwsError { why: "not an S3 resource" },
     }
 }
 
-pub fn do_destroy(r: model.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws.AwsError } {
+pub fn do_destroy(r: aws.Resource) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { aws_common.AwsError } {
     match r {
         .Bucket { name, reg, .. } => {
-            let creds = aws.read_creds()?
-            let clock = aws.civil_to_sigv4(std.sys.Clock.wall().ns)
-            let req = aws.s3_request("DELETE", name, reg, creds, clock, "", "")
-            let resp = aws.s3_execute(aws.with_s3_headers(http.ClientRequest.delete(req.url), req)?)?
+            let creds = aws_common.read_creds()?
+            let clock = aws_common.civil_to_sigv4(std.sys.Clock.wall().ns)
+            let req = aws_common.s3_request("DELETE", name, reg, creds, clock, "", "")
+            let resp = aws_common.s3_execute(aws_common.with_s3_headers(http.ClientRequest.delete(req.url), req)?)?
             if resp.status == 204 {
                 "deleted bucket '$name'\n"
             } else if resp.status == 404 {
                 "bucket '$name' already gone\n"
             } else {
                 let detail = resp.text() catch { http.ClientError.Request | http.ClientError.Response => "(unreadable AWS response)" }
-                fail aws.AwsError { why: "delete '$name': HTTP ${resp.status}\n$detail" }
+                fail aws_common.AwsError { why: "delete '$name': HTTP ${resp.status}\n$detail" }
             }
         }
-        _ => fail aws.AwsError { why: "not an S3 resource" },
+        _ => fail aws_common.AwsError { why: "not an S3 resource" },
     }
 }
 
 /// Basic input checks shared by this resource's apply path.
-fn validate_bucket(reg: str, versioning: Option<str>, encryption: Option<str>) fails { aws.AwsError } {
+fn validate_bucket(reg: str, versioning: Option<str>, encryption: Option<str>) fails { aws_common.AwsError } {
     if reg.is_empty() {
-        fail aws.AwsError { why: "'reg' must not be empty" }
+        fail aws_common.AwsError { why: "'reg' must not be empty" }
     }
     match versioning {
-        .Some(v) => aws.require_enum(v, "versioning", ["Enabled", "Suspended"])?,
+        .Some(v) => aws_common.require_enum(v, "versioning", ["Enabled", "Suspended"])?,
         .None => (),
     }
     match encryption {
-        .Some(e) => aws.require_enum(e, "encryption", ["AES256", "aws:kms"])?,
+        .Some(e) => aws_common.require_enum(e, "encryption", ["AES256", "aws:kms"])?,
         .None => (),
     }
 }
@@ -254,7 +247,7 @@ test "versioning_xml wraps the status" {
 }
 
 test "tagging_xml renders every tag" {
-    let xml = tagging_xml([model.Tag { key: "env", value: "prod" }, model.Tag { key: "team", value: "infra" }])
+    let xml = tagging_xml([aws.Tag { key: "env", value: "prod" }, aws.Tag { key: "team", value: "infra" }])
     assert xml.contains("<Key>env</Key><Value>prod</Value>")
     assert xml.contains("<Key>team</Key><Value>infra</Value>")
 }
@@ -270,7 +263,7 @@ test "encryption_xml handles SSE-S3 and KMS" {
 }
 
 test "lifecycle_xml renders expiration and transition" {
-    let xml = lifecycle_xml([model.LifecycleRule {
+    let xml = lifecycle_xml([aws.LifecycleRule {
         id: "expire30",
         expiration_days: Option.Some(30),
         transition_days: Option.Some(7),
@@ -283,13 +276,13 @@ test "lifecycle_xml renders expiration and transition" {
 }
 
 test "pab_xml renders all four flags" {
-    let xml = pab_xml(model.PublicAccessBlock { block_public_acls: true, restrict_public_buckets: true })
+    let xml = pab_xml(aws.PublicAccessBlock { block_public_acls: true, restrict_public_buckets: true })
     assert xml.contains("<BlockPublicAcls>true</BlockPublicAcls>")
     assert xml.contains("<RestrictPublicBuckets>true</RestrictPublicBuckets>")
     assert xml.contains("<BlockPublicPolicy>false</BlockPublicPolicy>")
 }
 
-test "do_apply creates a bucket offline (stubbed HTTP + MemFs)" {
+test "apply_bucket creates a bucket offline (stubbed HTTP + MemFs)" {
     let config = http.ClientStubConfig.empty()
     provide { http.Client.Stub(config), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
         // stub: bucket doesn't exist yet (HEAD returns 404)
@@ -308,7 +301,7 @@ test "do_apply creates a bucket offline (stubbed HTTP + MemFs)" {
         std.sys.write_text("$home/.aws/credentials",
             "[default]\naws_access_key_id=AKIAIOSFODNN7EXAMPLE\naws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n")?
 
-        let bucket = model.Resource.Bucket {
+        let bucket = aws.Resource.Bucket {
             name: "my-bucket",
             reg: "ap-southeast-2",
             versioning: Option.Some("Enabled"),
@@ -319,7 +312,7 @@ test "do_apply creates a bucket offline (stubbed HTTP + MemFs)" {
             tags: Option.None,
             public_access_block: Option.None,
         }
-        let out = do_apply(bucket, Option.None)?
+        let out = apply_bucket(bucket, Option.None)?
         assert out.contains("created bucket 'my-bucket'")
         assert out.contains("set versioning")
         assert out.contains("set encryption")

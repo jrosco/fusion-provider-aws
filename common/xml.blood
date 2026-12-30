@@ -1,4 +1,4 @@
-namespace aws
+namespace aws_common
 
 // Flat indexes avoid recursive allocations. Node 0 is the validated document root.
 pub struct Element {

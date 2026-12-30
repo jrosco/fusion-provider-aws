@@ -1,17 +1,17 @@
 namespace iam
 
-priv fn sample_trust() -> model.PolicyDocument {
-    model.PolicyDocument { statements: [model.PolicyStatement {
+priv fn sample_trust() -> aws.PolicyDocument {
+    aws.PolicyDocument { statements: [aws.PolicyStatement {
         effect: "Allow", actions: ["sts:AssumeRole"], resources: [], service_principal: .Some("ec2.amazonaws.com"),
     }] }
 }
 
 test "IAM plans normalize root paths, detect trust drift and replace changed paths" {
-    let desired = model.Resource.IamRole { name: "role", assume_role_policy: sample_trust() }
-    let same = model.Resource.IamRole { name: "role", path: .Some("/"), assume_role_policy: sample_trust() }
-    let changed = model.Resource.IamRole { name: "role", path: .Some("/other/"), assume_role_policy: sample_trust() }
-    let different = model.Resource.IamRole { name: "role", assume_role_policy: model.PolicyDocument {
-        statements: [model.PolicyStatement { effect: "Deny", actions: ["sts:AssumeRole"], resources: [] }],
+    let desired = aws.Resource.IamRole { name: "role", assume_role_policy: sample_trust() }
+    let same = aws.Resource.IamRole { name: "role", path: .Some("/"), assume_role_policy: sample_trust() }
+    let changed = aws.Resource.IamRole { name: "role", path: .Some("/other/"), assume_role_policy: sample_trust() }
+    let different = aws.Resource.IamRole { name: "role", assume_role_policy: aws.PolicyDocument {
+        statements: [aws.PolicyStatement { effect: "Deny", actions: ["sts:AssumeRole"], resources: [] }],
     } }
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
         assert role_action(desired, .None)? == "create"
@@ -25,11 +25,11 @@ test "GetRole and GetRolePolicy map to actual ARN, path, trust and inline policy
     let body = "<GetRoleResponse><GetRoleResult><Role><RoleName>demo</RoleName><Path>/app/</Path><RoleId>test-id</RoleId><Arn>arn:aws:iam::123456789012:role/app/demo</Arn><AssumeRolePolicyDocument>{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"sts:AssumeRole\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"}}]}</AssumeRolePolicyDocument></Role></GetRoleResult></GetRoleResponse>"
     let doc = inline_document("<GetRolePolicyResponse><GetRolePolicyResult><PolicyDocument>{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"*\"}]}</PolicyDocument></GetRolePolicyResult></GetRolePolicyResponse>")?
     let reply = role_reply("demo", body, .Some(doc))?
-    assert reply.id == "role:demo"
-    assert reply.outputs[0].value == "arn:aws:iam::123456789012:role/app/demo"
-    let resource: model.Resource = std.json.decode(reply.config)?
+    assert reply.id == .Some("role:demo")
+    assert (reply.outputs.clone() ?? [])[0].value == "arn:aws:iam::123456789012:role/app/demo"
+    let resource: aws.Resource = std.json.decode((reply.config.clone() ?? ""))?
     assert resource is .IamRole { policy: .Some, .. }
-    assert reply.config.contains("/app/")
+    assert (reply.config.clone() ?? "").contains("/app/")
 }
 
 test "IAM import distinguishes NoSuchEntity from access denied" {
@@ -38,7 +38,7 @@ test "IAM import distinguishes NoSuchEntity from access denied" {
         std.sys.Fs.make_dir_all("$home/.aws")?
         std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=offline\naws_secret_access_key=offline\n")?
         http.ClientStubCtrl.on_post("/", 404, "<ErrorResponse><Error><Code>NoSuchEntity</Code></Error></ErrorResponse>")
-        assert !execute(.Import { id: "demo" })?.exists
+        assert execute(.Import { id: "demo" })?.exists == .Some(false)
     }
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv } {
         let home = std.sys.Env.var("HOME") ?? "."
@@ -48,7 +48,7 @@ test "IAM import distinguishes NoSuchEntity from access denied" {
         let denied = try {
             execute(.Import { id: "demo" })?
             false
-        } catch { aws.AwsError => true }
+        } catch { aws_common.AwsError => true }
         assert denied
     }
 }
@@ -59,11 +59,11 @@ test "an IAM trust update uses the live document without creating the role" {
         std.sys.Fs.make_dir_all("$home/.aws")?
         std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=offline\naws_secret_access_key=offline\n")?
         http.ClientStubCtrl.on_post("/", 200, "<Response/>")
-        let old = model.Resource.IamRole { name: "demo", assume_role_policy: model.PolicyDocument {
-            statements: [model.PolicyStatement { effect: "Allow", actions: ["sts:AssumeRole"], resources: [], service_principal: .Some("lambda.amazonaws.com") }],
+        let old = aws.Resource.IamRole { name: "demo", assume_role_policy: aws.PolicyDocument {
+            statements: [aws.PolicyStatement { effect: "Allow", actions: ["sts:AssumeRole"], resources: [], service_principal: .Some("lambda.amazonaws.com") }],
         } }
-        let desired = model.Resource.IamRole { name: "demo", assume_role_policy: sample_trust() }
-        let result = apply_role(desired, .Some(old), .Planned)?
+        let desired = aws.Resource.IamRole { name: "demo", assume_role_policy: sample_trust() }
+        let result = apply_role(desired, .Some(old))?
         assert result.contains("updated trust policy")
         assert http.ClientStubCtrl.request_count() == 2
     }
@@ -75,7 +75,7 @@ test "IAM destroy tolerates absent inline policies and roles" {
         std.sys.Fs.make_dir_all("$home/.aws")?
         std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=offline\naws_secret_access_key=offline\n")?
         http.ClientStubCtrl.on_post("/", 404, "<ErrorResponse><Error><Code>NoSuchEntity</Code></Error></ErrorResponse>")
-        let resource = model.Resource.IamRole { name: "demo", assume_role_policy: sample_trust() }
+        let resource = aws.Resource.IamRole { name: "demo", assume_role_policy: sample_trust() }
         let reply = execute(.Destroy { resource })?
         assert reply.ok
         assert http.ClientStubCtrl.request_count() == 2

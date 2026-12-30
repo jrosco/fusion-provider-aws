@@ -1,4 +1,4 @@
-namespace aws
+namespace aws_common
 
 // Shared functions for every AWS resource: credentials, SigV4 signing, request
 // building, a generic execute helper, and basic input checks. A new resource file
@@ -7,15 +7,6 @@ namespace aws
 @derive(Show, Eq)
 pub struct AwsError {
     why: str,
-}
-
-// Protocol response (must match what the engine expects).
-@derive(std.Json)
-pub struct Resp {
-    ok: bool = true,
-    exists: bool = false,
-    output: str = "",
-    why: str = "",
 }
 
 // --- AWS SigV4 signing (proven byte-exact against the AWS test vector) -----
@@ -333,7 +324,7 @@ fn resolve_ref(s: str, acct: str) -> str {
 }
 
 /// Is the account ID needed to serialise this policy (any `{account}` or `role/` ref)?
-fn needs_account(doc: model.PolicyDocument) -> bool {
+fn needs_account(doc: aws.PolicyDocument) -> bool {
     for s in doc.statements {
         for r in s.resources {
             if r.contains("{account}") || r.contains("role:") { return true }
@@ -365,7 +356,7 @@ fn json_string_array(values: Vec<str>, acct: str) -> str {
     out
 }
 
-fn build_principal(s: model.PolicyStatement, acct: str) -> str {
+fn build_principal(s: aws.PolicyStatement, acct: str) -> str {
     let has_aws = match s.aws_principal { .Some(v) => v.len() > 0, .None => false }
     let has_svc = match s.service_principal { .Some(p) => !p.is_empty(), .None => false }
     if !has_aws && !has_svc { return "" }
@@ -389,7 +380,7 @@ fn build_principal(s: model.PolicyStatement, acct: str) -> str {
     out
 }
 
-fn build_statement(s: model.PolicyStatement, acct: str) -> str {
+fn build_statement(s: aws.PolicyStatement, acct: str) -> str {
     let out = "{\"Effect\":\"${s.effect}\",\"Action\":"
     out.push(json_string_array(s.actions, acct))
     if s.resources.len() > 0 {
@@ -402,7 +393,7 @@ fn build_statement(s: model.PolicyStatement, acct: str) -> str {
 }
 
 /// Serialise a typed policy to the JSON document AWS expects (resolving references).
-pub fn build_policy(doc: model.PolicyDocument, creds: AwsCreds, clock: Sigv4Clock) -> str needs { http.Client } fails { AwsError } {
+pub fn build_policy(doc: aws.PolicyDocument, creds: AwsCreds, clock: Sigv4Clock) -> str needs { http.Client } fails { AwsError } {
     let acct = if needs_account(doc) { sts_get_account_id(creds, clock)? } else { "" }
     let out = "{\"Version\":${std.json.encode(doc.version)},\"Statement\":["
     let i: u64 = 0
@@ -417,7 +408,7 @@ pub fn build_policy(doc: model.PolicyDocument, creds: AwsCreds, clock: Sigv4Cloc
 
 /// Structural validation — runs locally, before any AWS call. `Principal` is optional:
 /// identity policies (roles) omit it; resource policies (buckets) set it.
-pub fn verify_policy(doc: model.PolicyDocument) fails { AwsError } {
+pub fn verify_policy(doc: aws.PolicyDocument) fails { AwsError } {
     if doc.statements.len() == 0 {
         fail AwsError { why: "policy: at least one statement is required" }
     }
